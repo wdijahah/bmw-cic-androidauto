@@ -19,7 +19,7 @@
 # (drive.txt: 0 LHD, 1 RHD; without one on the stick the car keeps the one it has).
 CPL_SET_ONLY="logs.on name.txt drive.txt"
 # aecrec.all: every call recorded (both voices) while the stick carries it; put on a stick by hand, never by the build.
-CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ackevery.txt txsync.on txbatch.on dspflags.txt early.on dump.on procs.on nosvs.on aecrec.all"
+CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ackevery.txt txsync.on txbatch.on dspflags.txt early.on dump.on procs.on nosvs.on radiosiri.on aecrec.all"
 [ -f "$USB/CPLSET/switches.list" ] && CPL_SWITCHES="$CPL_SWITCHES $(cat "$USB/CPLSET/switches.list")"
 # One-shot switches: installed from the stick, then renamed <name>.used on it so re-inserting the stick to collect
 # logs neither re-arms it nor removes an unused switch; a stick with neither removes the CIC's copy. aecrec.on records

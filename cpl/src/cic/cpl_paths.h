@@ -40,6 +40,10 @@
 #define CPL_AUXSRC CPL_DIR "/auxsrc"
 #define CPL_AUXSRC_STATE "/dev/shmem/cpl.auxsrc"
 #define CPL_NOSVS_ON CPL_DIR "/nosvs.on"
+/* Exists = the RADIO hardkey starts Siri while CarPlay is on screen (held: Siri
+ * listens, like the steering-wheel voice key), for cars without a usable voice
+ * key. Without it RADIO stays stock CIC. Read at Connect. */
+#define CPL_RADIOSIRI_ON CPL_DIR "/radiosiri.on"
 /* Made by hand: exists = the car's microphone goes to the phone without echo
  * cancelling (src/cic/aec.h). */
 #define CPL_AEC_OFF CPL_DIR "/aec.off"

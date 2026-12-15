@@ -2688,6 +2688,27 @@ static void ptt_send(int down) {
     clog(down ? "KEY ptt -> Siri down" : "KEY ptt -> Siri up");
     if (g_cp_input) g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_SIRI, down);
 }
+/* A voice-key press sent to the phone as Siri (the steering-wheel key, or RADIO with radiosiri.on): Siri down, and
+ * 0x31 asked from the press on. */
+static void siri_key_down() {
+    ptt_send(1);
+    /* 0x31 from the press on (voice_ptt_wanted); the executor worker may be idle (picture hidden): wake it */
+    long now = mono_ms(); g_v_ptt_at = now ? now : 1;
+    /* On the HMI thread (where the executor's jobs run) issue the 0x31 request immediately from the key handler
+       rather than waiting in the executor queue, which can be delayed by seconds under heavy SH4 load and cause
+       the CIC to grant 0x31 after Siri has already closed the mic. Skip if inside auto_tick (avoid nested dispatch)
+       or off the HMI thread (iba_before). */
+    static int told_thread = 0;
+    int here = g_iba_tid != -1 && pthread_self() == g_iba_tid && !g_in_auto_tick;
+    if (!told_thread) {
+        told_thread = 1;
+        clog_val(here ? "voice key: on the HMI thread, 0x31 is asked from the key handler; thread"
+                      : "voice key: not on the HMI thread (or before its first job), 0x31 goes through the executor; thread",
+                 (int)pthread_self());
+    }
+    if (here) voice_tick(g_app, now);
+    if (!hmi_post(JOB_VOICE)) clog("voice: Siri key, executor not woken (0x31 waits for the phone's mic)");
+}
 static int ptt_take() {
     if (!voice_lib() || !g_cp_input || g_ptt_cic) return 0;
     if (g_ptt_down) return 1;
@@ -2710,25 +2731,7 @@ static int ptt_hook(void* self, void* msg) {
     if (!((Decode)b->f.decode)(msg, (char*)self + 124, 3)) return 0;   /* as the original */
     ((Valid)b->f.valid)(self, 1);
     int v = *((const unsigned char*)self + 124);
-    if (v == 1 && !g_ptt_down) {
-        ptt_send(1);
-        /* 0x31 from the press on (voice_ptt_wanted); the executor worker may be idle (picture hidden): wake it */
-        long now = mono_ms(); g_v_ptt_at = now ? now : 1;
-        /* On the HMI thread (where the executor's jobs run) issue the 0x31 request immediately from the key handler
-           rather than waiting in the executor queue, which can be delayed by seconds under heavy SH4 load and cause
-           the CIC to grant 0x31 after Siri has already closed the mic. Skip if inside auto_tick (avoid nested dispatch)
-           or off the HMI thread (iba_before). */
-        static int told_thread = 0;
-        int here = g_iba_tid != -1 && pthread_self() == g_iba_tid && !g_in_auto_tick;
-        if (!told_thread) {
-            told_thread = 1;
-            clog_val(here ? "voice key: on the HMI thread, 0x31 is asked from the key handler; thread"
-                          : "voice key: not on the HMI thread (or before its first job), 0x31 goes through the executor; thread",
-                     (int)pthread_self());
-        }
-        if (here) voice_tick(g_app, now);
-        if (!hmi_post(JOB_VOICE)) clog("voice: Siri key, executor not woken (0x31 waits for the phone's mic)");
-    }
+    if (v == 1 && !g_ptt_down) siri_key_down();
     else if (v == 0 && g_ptt_down) ptt_send(0);
     else if (v != 0 && v != 1) clog_val("KEY ptt value", v);
     return 1;
@@ -2915,7 +2918,9 @@ static void tel_restore() {
  *   - If CHmiApplicationManager resolution fails: MENU and OPTION stay stock CIC so the user
  *     is never stranded without a CIC Home button; NAV/MEDIA/TEL shortcuts still run.
  *   - Only active while CarPlay is shown on screen (g_live_disp && !g_cam). Outside CarPlay
- *     every key passes straight to HmiMain's original handler. RADIO (5) is always stock CIC.
+ *     every key passes straight to HmiMain's original handler. RADIO (5) is stock CIC unless
+ *     CPL_RADIOSIRI_ON exists (read at Connect): it is then the Siri key, as the steering-wheel
+ *     voice key (needs voice; held = Siri listens).
  *   - Installed at Connect (keys_install), restored at session end and destroy (keys_restore). */
 static const char kTuiKeyVtable[] = "_ZTV23CTerminalUIInputHandler";
 static const char kMainMenuCtrlEv[] = "_ZN14CHmiMainMenuL615controllerEventEPK9CHmiEvent";
@@ -2924,6 +2929,7 @@ enum {
     CIC_KEY_MENU   = 1,
     CIC_KEY_OPTION = 3,
     CIC_KEY_MEDIA  = 4,   /* CD / MEDIA hardkey */
+    CIC_KEY_RADIO  = 5,   /* RADIO hardkey: Siri with radiosiri.on, else stock */
     CIC_KEY_TEL    = 6,   /* TEL hardkey */
     CIC_KEY_NAV    = 7,   /* NAV hardkey */
     CIC_APP_MAINMENU = 15
@@ -2941,7 +2947,13 @@ static int g_home_held = 0;       /* AP_BUTTON_HOME sent down to the phone */
 static int g_menu_swallowed = 0;  /* MENU down was consumed by us (also consume its up) */
 static int g_opt_held = 0;        /* OPTION down was consumed by us (trigger CIC Home on up) */
 static unsigned g_ui_key_held = 0; /* bitmask of requestUI hardkeys held: 1=NAV, 2=MEDIA, 4=TEL */
+static int g_radio_siri = 0;      /* CPL_RADIOSIRI_ON at Connect: RADIO is the Siri key */
+static int g_radio_held = 0;      /* RADIO down was consumed by us (its up too) */
 static void tui_keys_release(const char* why) {
+    if (g_radio_held) {
+        g_radio_held = 0;
+        if (g_ptt_down) ptt_send(0);
+    }
     if (g_home_held) {
         g_home_held = 0;
         int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_HOME, 0) : -1;
@@ -3011,6 +3023,20 @@ static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int*
         } else if (g_opt_held) {
             g_opt_held = 0;
             tui_go_cic_home();
+            return 1;
+        }
+    } else if (k == CIC_KEY_RADIO && g_radio_siri) {
+        if (pressed) {
+            if (g_radio_held) return 1;                    /* repeats / long press of the same push */
+            if (active && ptt_take()) {
+                g_radio_held = 1;
+                clog("KEY radio -> Siri");
+                if (!g_ptt_down) siri_key_down();          /* not if the steering-wheel key holds Siri already */
+                return 1;
+            }
+        } else if (g_radio_held) {
+            g_radio_held = 0;
+            if (g_ptt_down) ptt_send(0);
             return 1;
         }
     } else if (k == CIC_KEY_NAV || k == CIC_KEY_MEDIA || k == CIC_KEY_TEL) {
@@ -3091,9 +3117,11 @@ static void tui_key_install(void* self) {
     }
     /* field by field: avoid 20-byte struct copy sfunc (__movstr) on SH4 */
     g_tk.orig = h; g_tk.get_appmgr = get_inst; g_tk.appmgr_vptr = appmgr_vptr; g_tk.appmgr_ok = appmgr_ok;
+    g_radio_siri = file_exists(CPL_RADIOSIRI_ON);
     g_tk.slot = slot; *slot = (unsigned long)&tui_key_hook;   /* one aligned store */
     n = put_str(t, 0, "tui key hook installed: orig="); n = put_hex(t, n, h);
     n = put_str(t, n, " menu/option="); n = put_int(t, n, appmgr_ok);
+    n = put_str(t, n, " radio=siri:"); n = put_int(t, n, g_radio_siri);
     n = put_str(t, n, " ui=nav/media/tel appmgr_get="); n = put_hex(t, n, get_inst); t[n] = 0; clog(t);
 }
 static void tui_key_restore() {

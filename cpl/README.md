@@ -84,6 +84,9 @@ T2UB Nano. Other RTL8821CU Wi-Fi + Bluetooth dongles should work but are unteste
 
 - **No call or Siri audio (voice connection refused):** Create an empty file named `nosvs.on` inside `CPLSET/` on the USB stick
   and reinstall.
+- **No usable voice key on the steering wheel:** Create an empty file named `radiosiri.on` inside `CPLSET/` on the USB stick
+  and reinstall. While CarPlay is on screen, the RADIO hardkey then starts Siri (hold it while you speak, like the voice
+  key). Outside CarPlay RADIO stays stock. Remove the file from the stick and reinstall to go back.
 
 ## Licence
 
