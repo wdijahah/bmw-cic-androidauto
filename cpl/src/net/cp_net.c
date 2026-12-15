@@ -953,6 +953,15 @@ static int read_params(struct cp_net *n)
          p->formats, (unsigned long)p->in_max, p->in_divisor, p->in_remainder, p->in_alignment,
          (unsigned long)p->out_max, p->out_divisor, p->out_remainder, p->out_alignment,
          p->out_max_datagrams, n->ncm->max_segment);
+    /* Some iPhones on iOS 27 send blocks in their own format ("ncmx") until the
+     * host selects one. Like the input size below, for alternate setting 0. */
+    if (p->formats & 2) {
+        if (n->ncm->control(n->ncm, 0x21, NCM_REQ_SET_NTB_FORMAT, NCM_NTB_FORMAT_NTB16, NULL, 0,
+                            CONTROL_TIMEOUT_MS) < 0)
+            LOGW(TAG, "SET_NTB_FORMAT NTB16 refused");
+        else
+            LOGI(TAG, "NTB format NTB16 set");
+    }
     /* The function ends an NTB of exactly dwNtbInMaxSize without a short
      * packet, so the read buffer is that size. We tell it the size we use
      * (as Linux's cdc_ncm does), which also undoes a smaller one a previous

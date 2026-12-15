@@ -18,6 +18,8 @@
 
 /* Class requests to the communication interface. */
 #define NCM_REQ_GET_NTB_PARAMETERS 0x80  /* bmRequestType 0xA1, 28 bytes back */
+#define NCM_REQ_SET_NTB_FORMAT 0x84      /* bmRequestType 0x21, no data, wValue the format */
+#define NCM_NTB_FORMAT_NTB16 0
 #define NCM_REQ_SET_NTB_INPUT_SIZE 0x86  /* bmRequestType 0x21, 4 bytes (dwNtbInMaxSize) */
 /* CDC ECM SET_ETHERNET_PACKET_FILTER, bmRequestType 0x21, no data, wValue the
  * packet types; Linux's cdc_ncm sends directed | broadcast | all multicast. */
