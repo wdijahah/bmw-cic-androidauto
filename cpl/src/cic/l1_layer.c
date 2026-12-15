@@ -133,6 +133,9 @@ static struct {
     int regflip, regflip_logged, ruf_logged;
     int learn_left, learn_logged, applied_logged;   /* addresses computed, checked after a driver update */
     uint32_t da[L1_NSURF];
+    /* L1's window: the picture's width (l1_set_width), centred. win_wp / win_ws are what l1c_locked writes
+     * (0 / 479 << 16 | 1280 for the full screen, the driver's own values for our 1279x479 viewports). */
+    uint32_t win_wp, win_ws;
     int ruf_late;                    /* the last RUF wait ended without the hardware applying the registers */
     unsigned long rflips, rflip_gf, reg_fixes, ruf_timeouts, stats_rflips, late_flips;
     double ruf_max_ms;
@@ -320,6 +323,29 @@ static void ruf_wait_locked(void);
 static int l1_ours_locked(void);
 static int regs_put_locked(int why);
 
+/* L1WS: height - 1 in bits 31-16, width in bits 15-0; L1WP: y in bits 31-16, x in bits 15-0 (even). A width of 0 or
+ * over L1_W is the full screen. */
+#define L1_WS_FULL (((uint32_t)(L1_H - 1) << 16) | (uint32_t)L1_W)
+static void window_calc(unsigned w, uint32_t *wp, uint32_t *ws)
+{
+    if (w == 0 || w > L1_W)
+        w = L1_W;
+    *ws = ((uint32_t)(L1_H - 1) << 16) | (uint32_t)w;
+    *wp = (uint32_t)((L1_W - w) / 2) & ~1u;
+}
+
+/* The window as l1c_locked and regs_put_locked write it (before the first l1_set_width: the full screen). */
+static void window_get_locked(uint32_t *wp, uint32_t *ws)
+{
+    if (!L1S.win_ws) {
+        *wp = 0;
+        *ws = L1_WS_FULL;
+        return;
+    }
+    *wp = L1S.win_wp;
+    *ws = L1S.win_ws;
+}
+
 /* After each of our gf_layer_update(NO_WAIT_VSYNC) calls: because gf_layer_set_surfaces is never called on L1,
  * carmine_layer_program(L1) wrote L1M = 0, L1DA = 0, L1DA2 = 0, L1EM = 0 and DCM2 = 3 (while programming geometry,
  * blending, colour matrix and DCM1.L1E). Write our VRAM offset (L1DA / L1DA2), L1M_OURS and DCM2 = 3 immediately via
@@ -328,10 +354,11 @@ static int regs_put_locked(int why);
 static void l1c_locked(int why)
 {
     volatile uint32_t *r = L1S.regs;
-    uint32_t m, d, em, da_before, da;
+    uint32_t m, d, em, da_before, da, wp, ws;
     if (!r)
         return;
     da = L1S.da[L1S.front];
+    window_get_locked(&wp, &ws);
     m = r[L1R_L1M];                      /* applied (for the log only) */
     da_before = r[L1R_L1DA];
     d = r[L1R_DCM2];
@@ -339,6 +366,9 @@ static void l1c_locked(int why)
     r[L1R_L1DA] = da;
     r[L1R_L1DA2] = da;
     r[L1R_L1M] = L1M_OURS;
+    /* The driver programmed the window from our 1279x479 viewports: cut it to the picture (l1_set_width) */
+    r[L1R_L1WP] = wp;
+    r[L1R_L1WS] = ws;
     r[L1R_DCM2] = 3u;                    /* RUM | RUF, as devg-carmine writes it */
     L1S.l1c_fixes++;
     if (d & 2u)
@@ -488,12 +518,14 @@ static void ruf_wait_locked(void)
 static int regs_put_locked(int why)
 {
     volatile uint32_t *r = L1S.regs;
-    uint32_t da = L1S.da[L1S.front];
+    uint32_t da = L1S.da[L1S.front], wp, ws;
     int put = why == A_FLIP;
+    window_get_locked(&wp, &ws);
     if ((r[L1R_L1EM] & L1EM_CAOFS_MASK) != 0 && L1S.l1em_logged++ < 5)
         LOGE(TAG, "l1.regs.l1em: L1EM 0x%08x has non-zero CAOFS 0x%x during %s", (unsigned)r[L1R_L1EM],
              (unsigned)(r[L1R_L1EM] & L1EM_CAOFS_MASK), k_assert_name[why]);
-    if (r[L1R_L1M] != L1M_OURS || r[L1R_L1DA] != da || r[L1R_L1DA2] != da) {
+    if (r[L1R_L1M] != L1M_OURS || r[L1R_L1DA] != da || r[L1R_L1DA2] != da || r[L1R_L1WP] != wp ||
+        r[L1R_L1WS] != ws) {
         if (why != A_FLIP)
             L1S.reg_fixes++;
         put = 1;
@@ -503,6 +535,8 @@ static int regs_put_locked(int why)
     r[L1R_L1DA] = da;
     r[L1R_L1DA2] = da;
     r[L1R_L1M] = L1M_OURS;
+    r[L1R_L1WP] = wp;
+    r[L1R_L1WS] = ws;
     r[L1R_DCM2] = 3u;
     ruf_wait_locked();
     if (!L1S.applied_logged) {
@@ -621,6 +655,13 @@ static void handback_locked(const char *why)
         do {
             rc2 = bind_back_locked();
         } while (rc2 != 0 && ++tries < 3);
+    }
+    if (L1S.regs && L1S.win_ws && (L1S.win_wp != 0 || L1S.win_ws != L1_WS_FULL)) {
+        /* we cut the window (l1_set_width): the capture (camera, DVD, AUX) gets the full screen back */
+        L1S.regs[L1R_L1WP] = 0;
+        L1S.regs[L1R_L1WS] = L1_WS_FULL;
+        L1S.regs[L1R_DCM2] = 3u;
+        ruf_wait_locked();
     }
     L1S.handbacks++;
     L1S.retry_ms = l1_now_ms();
@@ -1166,6 +1207,31 @@ void l1_assert(const char *why)
     pthread_mutex_lock(&g_l1m);
     if (L1S.asserting)
         assert_locked(A_OWN);
+    pthread_mutex_unlock(&g_l1m);
+}
+
+void l1_set_width(unsigned w)
+{
+    uint32_t wp, ws;
+    volatile uint32_t *r;
+    window_calc(w, &wp, &ws);
+    pthread_mutex_lock(&g_l1m);
+    if (L1S.win_ws == ws && L1S.win_wp == wp) {
+        pthread_mutex_unlock(&g_l1m);
+        return;
+    }
+    L1S.win_wp = wp;
+    L1S.win_ws = ws;
+    r = L1S.regs;
+    LOGI(TAG, "picture %u px wide: L1 window x %u, width %u (L1WP 0x%08x, L1WS 0x%08x)%s", w, (unsigned)(wp & 0xffffu),
+         (unsigned)(ws & 0xffffu), (unsigned)wp, (unsigned)ws,
+         L1S.asserting && r && l1_ours_locked() ? ", applied now" : ", at the next take");
+    if (L1S.asserting && r && l1_ours_locked()) {   /* a format change within the stream */
+        r[L1R_L1WP] = wp;
+        r[L1R_L1WS] = ws;
+        r[L1R_DCM2] = 3u;
+        ruf_wait_locked();
+    }
     pthread_mutex_unlock(&g_l1m);
 }
 

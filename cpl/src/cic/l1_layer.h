@@ -115,6 +115,11 @@ int l1_take(void);
 void l1_handback(const char *why);
 /* Plugin, right after a show list of its own on display 0. */
 void l1_assert(const char *why);
+/* Screen thread, when the phone's SPS gives a new picture width. The DSP writes a picture narrower than L1_W at
+ * column 0 of the 1280x480 surfaces and never clears the columns to its right, so L1's window (L1WP / L1WS) is cut to
+ * the picture's width and centred; the screen beside it stays black. 0 or L1_W (CarPlay) is the full screen, exactly
+ * as before. Applied at once while L1 is ours, else at the next take. */
+void l1_set_width(unsigned w);
 /* HmiMain's show lists on display 0 so far (through the hook; the plugin's own, by dlsym, are not counted). The
  * plugin re-shows its list only when this count changes, since blindly re-showing blanks L1 each time. */
 unsigned long l1_hmi_shows(void);

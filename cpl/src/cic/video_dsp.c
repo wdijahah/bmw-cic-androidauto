@@ -32,6 +32,7 @@
 #include "dsp_hooks.h"
 #include "dsp_ring.h"
 #include "file_writer.h"
+#include "l1_layer.h"
 #include "video.h"
 #include "rgb_mailbox.h"
 
@@ -370,7 +371,8 @@ static void check_limits(const struct dsp_sps *s, int cabac)
              DSP_MAX_MBS);
     if (cpr_stream_on() && (s->width != 1280 || s->height != 480))
         LOGW(TAG, "RGB route offered 1280x480 but the phone sends %ux%u: the DSP writes it at 0,0 of "
-                  "the 1280x480 displayable; the rest of the buffer is not cleared",
+                  "the 1280x480 displayable; the rest of the buffer is not cleared (L1's window is cut to the "
+                  "picture's width and centred)",
              s->width, s->height);
     if (s->width > DSP_SQUEEZE_WIDTH)
         LOGI(TAG, "width %u > %u: %s", s->width, DSP_SQUEEZE_WIDTH,
@@ -427,6 +429,7 @@ static int store_params(struct video *v, const uint8_t *sps, size_t nsps, const 
         check_limits(&s, dsp_pps_cabac(pps, npps));
         v->ring->width = s.width;
         v->ring->height = s.height;
+        l1_set_width(s.width);           /* narrower than 1280 (screen mirroring): L1's window cut and centred */
     } else {
         LOGW(TAG, "SPS not parsed: size left at %ux%u", (unsigned)v->ring->width,
              (unsigned)v->ring->height);
