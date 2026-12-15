@@ -71,7 +71,12 @@ Dual-licensed under BSD-2-Clause OR CC0-1.0 (used under CC0-1.0).
 
 5. FAAD2 2.11.4
 ---------------
-The AAC-LC part of libfaad, unmodified, is compiled into CPL/libcicplay.so.
+The AAC-LC part of libfaad is compiled into CPL/libcicplay.so, with AAC-ELD
+(480 samples) added by cpl/patches/faad2-2.11.4-aac-eld.patch. The patch's low
+delay window table (libfaad/eld_win.h) and filterbank follow FFmpeg's
+libavcodec/aactab.c and aac/aacdec_dsp_template.c (https://ffmpeg.org/):
+Copyright (c) 2005-2006 Oded Shimon, 2006-2007 Maxim Gavrilov and the FFmpeg
+developers, GNU Lesser General Public License v2.1 or later.
 https://github.com/FreewareAdvancedAudio/faad2 (from https://github.com/knik0/faad2)
 Copyright (C) 2003-2005 M. Bakker, Nero AG, http://www.nero.com
 Licensed under the GNU General Public License v2.0 or later (used here under

@@ -1,7 +1,8 @@
 # The third-party C files the build compiles (tools/build.py), one per line:
 # <library> <path inside third_party/<library>>. faad2, lwip and monocypher are their whole upstream trees
 # (git submodules at the release tags), so only the files listed here are built: FAAD2's AAC-LC decoder without
-# SBR/PS/SSR/DRM, lwIP's core, IPv4/IPv6, the API and Ethernet (our port is ../src/lwip_port), Monocypher's
+# SBR/PS/SSR/DRM (the build adds AAC-ELD to a copy of it: ../patches/faad2-2.11.4-aac-eld.patch), lwIP's core,
+# IPv4/IPv6, the API and Ethernet (our port is ../src/lwip_port), Monocypher's
 # library and its Ed25519 option. opus is our trimmed copy (one local change, see NOTICE): all of its .c files.
 faad2 libfaad/bits.c
 faad2 libfaad/cfft.c

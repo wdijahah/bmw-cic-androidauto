@@ -84,6 +84,46 @@ def third_party_sources(lib):
     return srcs
 
 
+def patched_tree(b, lib, patch):
+    """A copy of the submodule third_party/<lib> under the build directory with patches/<patch> applied; the submodule is
+    never modified. Every context and removed line must be where the patch says it is."""
+    src, dst = ROOT / 'third_party' / lib, b / 'patched' / lib
+    third_party_sources(lib)   # stops here if the submodule is not checked out
+    text = (ROOT / 'patches' / patch).read_text(encoding='latin-1')
+    files, name, at = {}, None, 0
+    for line in text.splitlines():
+        if line.startswith('--- '):
+            old = line[4:].split('\t')[0]
+        elif line.startswith('+++ '):
+            name = line[4:].split('\t')[0][2:]
+            files[name] = [[] if old == '/dev/null' else
+                           (src / name).read_text(encoding='latin-1').splitlines(), [], 0]   # old lines, new lines, read
+        elif line.startswith('@@ '):
+            at = int(re.match(r'@@ -(\d+)', line)[1]) - 1
+            f = files[name]
+            f[1] += f[0][f[2]:max(at, 0)]
+            f[2] = max(at, 0)
+        elif name and line[:1] in (' ', '-', '+'):
+            f = files[name]
+            if line[0] != '+':
+                if f[2] >= len(f[0]) or f[0][f[2]] != line[1:]:
+                    raise SystemExit(f'patches/{patch} does not apply to third_party/{lib}/{name}, line {f[2] + 1}: '
+                                     'another version of the submodule?')
+                f[2] += 1
+            if line[0] != '-':
+                f[1].append(line[1:])
+    for f in sorted(p for p in src.rglob('*') if p.is_file() and p.suffix in ('.c', '.h')):
+        files.setdefault(f.relative_to(src).as_posix(), None)
+    for name, f in files.items():
+        data = ((src / name).read_bytes() if f is None else
+                ('\n'.join(f[1] + f[0][f[2]:]) + '\n').encode('latin-1'))
+        out = dst / name
+        if not out.is_file() or out.read_bytes() != data:   # an unchanged file keeps its time: not built again
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+    return dst
+
+
 def version():
     for line in (SRC / 'cic/cpl_paths.h').read_text().splitlines():
         if line.startswith('#define CPL_VERSION'):
@@ -276,16 +316,19 @@ def build_libcicplay(t, b, mbedtls):
     objs += compile_all(t, lwip_srcs, b / 'obj/lwip',
                         ['-std=gnu99', '-fno-strict-aliasing', '-I' + rel(SRC / 'common')]
                         + lwip_inc + common)
-    # FAAD2, AAC-LC only, in float: on the SH4's FPU it runs about half the instructions of its fixed-point build.
+    # FAAD2, AAC-LC and AAC-ELD only (ELD_DEC: our patch, on a copy), in float: on the SH4's FPU it runs about half the
+    # instructions of its fixed-point build.
     # -O2 with inlining: decoded for every 21 ms of media; not -fomit-frame-pointer, with which this gcc can use wrong
     # stack slots. NDEBUG: an assert would take HmiMain down.
-    faad = ROOT / 'third_party/faad2'
-    objs += compile_all(t, third_party_sources('faad2'), b / 'obj/faad2',
+    faad = patched_tree(b, 'faad2', 'faad2-2.11.4-aac-eld.patch')
+    faad_srcs = [faad / f.relative_to(ROOT / 'third_party/faad2') for f in third_party_sources('faad2')]
+    objs += compile_all(t, faad_srcs, b / 'obj/faad2',
                         ['-std=gnu99', '-m4', '-ml', '-D_QNX_SOURCE', '-fPIC', '-O2',
                          '-finline-functions', '-finline-limit=2000', '-Wall', '-Wno-unused-function',
-                         '-DLC_ONLY_DECODER', '-DDISABLE_SBR', '-DHAVE_INTTYPES_H=1', '-DHAVE_STRING_H=1', '-DNDEBUG',
-                         '-DPACKAGE_VERSION="2.11.4"', '-I' + rel(faad / 'include'),
-                         '-I' + rel(faad / 'libfaad')])
+                         '-DLC_ONLY_DECODER', '-DELD_DEC', '-DDISABLE_SBR', '-DHAVE_INTTYPES_H=1', '-DHAVE_STRING_H=1',
+                         '-DNDEBUG', '-DPACKAGE_VERSION="2.11.4"', '-I' + rel(faad / 'include'),
+                         '-I' + rel(faad / 'libfaad')],
+                        deps=sorted((faad / 'libfaad').glob('*.h')))
     # libopus (decoder and encoder, mono voice) in fixed point: deterministic and byte-for-byte
     # reproducible against a host build. The float build takes about a fifth fewer instructions, but
     # more stack and heap, and has no exact reference. Never -fomit-frame-pointer: silk_burg_modified_c

@@ -2,10 +2,11 @@
  *
  * The stream rules live here; audio_dra300.c is the jitter buffer and writer that feeds decoder 3
  * (WAVE 48 kHz / 16 bit / 2 ch):
- *   - streams that play: LPCM 8..96 kHz mono or stereo and AAC-LC 44.1 / 48 kHz mono or stereo
+ *   - streams that play: LPCM 8..96 kHz mono or stereo, AAC-LC and AAC-ELD 44.1 / 48 kHz mono or stereo
  *     (decoded here, aac_dec.h). 48 kHz goes straight in, other rates are resampled to 48 kHz
  *     stereo; mono is doubled to stereo. Over the cable the phone sends its media as LPCM 48 kHz
- *     stereo big-endian S16 on stream 100 (audio.h), over Wi-Fi as AAC-LC on 102. Everything else
+ *     stereo big-endian S16 on stream 100 (audio.h), over Wi-Fi as AAC-LC on 102. AAC-ELD is the
+ *     sound of AirPlay screen mirroring (CarPlay is never offered it). Everything else
  *     (Opus, > 2 ch) is dropped with one log line when it opens: decoder 3 takes WAVE only
  *     (dra300_pcm's guard);
  *   - one stream at a time owns the output. A stream that sends a packet takes it if nobody owns
@@ -52,8 +53,9 @@ struct audio {
 struct audio_stream {
     struct audio *audio;
     char label[40];
+    const char *codec;           /* for the log */
     int plays;                   /* 0: dropped (format) */
-    struct aac_dec *aac;         /* AAC-LC: its decoder; NULL: LPCM */
+    struct aac_dec *aac;         /* AAC-LC, AAC-ELD: the decoder; NULL: LPCM */
     int rate;
     int channels;
     int rank;                    /* higher takes the output from lower */
@@ -67,7 +69,7 @@ struct audio_stream {
     unsigned long long frames;   /* 48 kHz stereo frames into the DRA300 FIFO */
 };
 
-static const char *const codec_names[] = {"AAC-LC", "Opus", "LPCM"};
+static const char *const codec_names[] = {"AAC-LC", "Opus", "LPCM", "AAC-ELD"};
 
 struct audio *audio_start(const struct dra_out_cfg *cfg)
 {
@@ -84,8 +86,8 @@ struct audio *audio_start(const struct dra_out_cfg *cfg)
         return NULL;
     }
     pthread_mutex_init(&a->lock, NULL);
-    LOGI(TAG, "output: LPCM %d..%d Hz and AAC-LC 44100/48000 Hz, 1..2 ch (to %d Hz stereo), goes to the DRA300's "
-              "decoder 3, anything else is dropped",
+    LOGI(TAG, "output: LPCM %d..%d Hz, AAC-LC and AAC-ELD 44100/48000 Hz, 1..2 ch (to %d Hz stereo), goes to the "
+              "DRA300's decoder 3, anything else is dropped",
          PCM_RATE_MIN, PCM_RATE_MAX, OUT_RATE);
     return a;
 }
@@ -155,7 +157,7 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
                                        int sample_rate, int channels)
 {
     struct audio_stream *s;
-    const char *name = (unsigned)codec < 3 ? codec_names[codec] : "?";
+    const char *name = (unsigned)codec < sizeof(codec_names) / sizeof(codec_names[0]) ? codec_names[codec] : "?";
     int rs_failed = 0;
     if (!a)
         return NULL;
@@ -165,12 +167,13 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
     s->audio = a;
     snprintf(s->label, sizeof(s->label), "%s", label ? label : "stream ?");
     s->rank = rank_of(label);
+    s->codec = name;
     s->rate = sample_rate;
     s->channels = channels;
     if (codec == AUDIO_LPCM) {
         s->plays = (channels == 1 || channels == 2) && sample_rate >= PCM_RATE_MIN && sample_rate <= PCM_RATE_MAX;
-    } else if (codec == AUDIO_AAC_LC) {
-        s->aac = aac_dec_open(sample_rate, channels);
+    } else if (codec == AUDIO_AAC_LC || codec == AUDIO_AAC_ELD) {
+        s->aac = aac_dec_open(codec == AUDIO_AAC_LC ? AAC_DEC_LC : AAC_DEC_ELD, sample_rate, channels);
         s->plays = s->aac != NULL;
     }
     if (s->plays && sample_rate != OUT_RATE && stream_alloc_resampler(s) != 0) {
@@ -188,12 +191,12 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
     else if (codec == AUDIO_LPCM)
         LOGW(TAG, "[audio-dsp.format] %s: %s %d Hz %d ch dropped: the DRA300 path takes %d..%d Hz 1..2 ch",
              s->label, name, sample_rate, channels, PCM_RATE_MIN, PCM_RATE_MAX);
-    else if (codec == AUDIO_AAC_LC)
+    else if (codec == AUDIO_AAC_LC || codec == AUDIO_AAC_ELD)
         LOGW(TAG, "[audio-dsp.format] %s: %s %d Hz %d ch dropped: the decoder takes 44100/48000 Hz 1..2 ch (or had no "
                   "memory)",
              s->label, name, sample_rate, channels);
     else
-        LOGW(TAG, "[audio-dsp.format] %s: %s %d Hz %d ch dropped: the DRA300 path plays LPCM and AAC-LC",
+        LOGW(TAG, "[audio-dsp.format] %s: %s %d Hz %d ch dropped: the DRA300 path plays LPCM, AAC-LC and AAC-ELD",
              s->label, name, sample_rate, channels);
     return s;
 }
@@ -416,9 +419,9 @@ void audio_stream_close(struct audio_stream *s)
     else
         LOGI(TAG, "%s closed: %lu packets dropped (format)", s->label, s->packets);
     if (s->aac && s->written)
-        LOGI(TAG, "%s: AAC-LC decode avg %lu us, max %lu us a unit (of %d us), %lu lost units concealed", s->label,
-             (unsigned long)(s->dec_us / (s->written + s->concealed)), (unsigned long)s->dec_max_us,
-             AAC_DEC_FRAMES * 1000000 / s->rate, s->concealed);
+        LOGI(TAG, "%s: %s decode avg %lu us, max %lu us a unit (of %d us), %lu lost units concealed", s->label,
+             s->codec, (unsigned long)(s->dec_us / (s->written + s->concealed)), (unsigned long)s->dec_max_us,
+             aac_dec_frames(s->aac) * 1000000 / s->rate, s->concealed);
     stream_free_resampler(s);
     aac_dec_close(s->aac);
     free(s);
