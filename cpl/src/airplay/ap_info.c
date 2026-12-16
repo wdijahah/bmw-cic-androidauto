@@ -315,8 +315,9 @@ static struct ap_pl *area(const struct airplay_view_area *a, bool safe)
     ap_pl_set(d, "heightPixels", ap_pl_uint((uint64_t)a->height));
     ap_pl_set(d, "originXPixels", ap_pl_uint((uint64_t)a->x));
     ap_pl_set(d, "originYPixels", ap_pl_uint((uint64_t)a->y));
+    /* false: iOS draws black behind the rounded corners of its UI; true showed its wallpaper there. */
     if (safe)
-        ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(true));
+        ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(false));
     return d;
 }
 
