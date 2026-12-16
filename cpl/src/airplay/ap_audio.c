@@ -38,6 +38,18 @@
 /* ... and an Opus one this long: a call should not lag (voice_qnx.c prebuffers 350 ms before a device opens, but
  * not again once it plays). Then it is filled in (voice_stream_lost). */
 #define REORDER_WAIT_OPUS_MS 60
+/* Lost packets of a held stream (ap_playout) are asked for again, over the control ports, with AirPlay's retransmit
+ * request (as shairport-sync's rtp_request_resend): 80 d5, length 1, the first sequence number, how many. The phone
+ * answers with 80 d6, 2 bytes, and the packet as it was. The hold gives the time: in the car units came 570 ms or
+ * more before their release, so a missing one can be waited for longer than without it. */
+#define RESEND_WAIT_MS 400
+#define RESEND_AGAIN_MS 80             /* asked for again after this long without an answer */
+#define RESEND_ASKS 4                  /* at most this often for one packet */
+#define RESEND_POLL_MS 10              /* the control port is looked at this often while an answer is awaited */
+#define RESEND_GIVE_UP 50              /* requests without any answer so far: this phone does not do it */
+#define RTCP_RESEND_REQUEST 0x55
+#define RTCP_RESEND_REPLY 0x56
+#define RTCP_HEADER_LEN 4
 /* What the hold leaves to the output when airplay_config.buffered_lead_ms is 0 (cpl_paths.h CPL_HOLD_OUT_MS). */
 #define OUTPUT_BUFFER_MS 200
 /* An AAC-LC stream is held (ap_playout) when its audioLatencyMs leaves at least this much over the output's
@@ -53,12 +65,17 @@ struct ap_audio {
     uint64_t connection_id;
     int data_fd, control_fd;
     pthread_t data_thread, control_thread;
+    bool control_started;
     atomic_bool closed;
     unsigned decrypted, auth_failures;
     unsigned unwanted, unwanted_run;   /* dropped undecrypted (audio_wanted 0): in all, in the current run */
     struct ap_reorder *reorder;        /* AAC-LC and Opus, data thread */
     struct ap_playout *hold;           /* AAC-LC with a long audioLatencyMs, after reorder; data thread */
     unsigned out_ms;                   /* the output's own buffer */
+    /* Asking for lost packets again; data thread (which then reads control_fd, there is no control thread). */
+    bool resend, resend_off;           /* resend_off: no more requests, the phone does not answer */
+    struct ap_addr resend_peer;        /* the phone's controlPort */
+    unsigned long resend_requests, resend_asked, resend_replies, resend_used;
     struct ap_stat released;           /* hold: decode and FIFO time of each unit it hands on (log on) */
 
     /* For /feedback: where playback started, to estimate the current sample. */
@@ -226,10 +243,123 @@ static void to_hold_lost(void *user, uint16_t sequence, unsigned count)
 
 static const struct ap_reorder_ops REORDER_TO_HOLD_OPS = {to_hold, to_hold_lost};
 
+/* One RTP packet of the data port, or (timing NULL) one the phone sent again: opened and handed on. buf is word
+ * aligned. False if it was dropped. */
+static bool take_packet(struct ap_audio *a, uint8_t *buf, int n, struct audio_timing *timing)
+{
+    struct airplay_server *server = a->session->server;
+    /* the per-packet timing only feeds the 5 s timing line: nothing of it with logging off */
+    const int timing_on = CP_LOG_ON(CP_LOG_INFO);
+    uint64_t rx_ns = timing_on ? ap_monotonic_ns() : 0;
+    uint8_t nonce[AP_NONCE_LEN] = {0};
+    size_t sealed = (size_t)n - RTP_HEADER_LEN - NONCE_TAIL_LEN;
+    memcpy(nonce + 4, buf + n - NONCE_TAIL_LEN, NONCE_TAIL_LEN);
+    uint32_t sample = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
+                      ((uint32_t)buf[6] << 8) | buf[7];
+    uint16_t sequence = (uint16_t)((buf[2] << 8) | buf[3]);
+    uint8_t *payload = buf + RTP_HEADER_LEN;
+    if (server->cb.audio_wanted && !server->cb.audio_wanted(server->user, a->type)) {
+        /* Nobody plays it (cicplay: media without the route): the open is skipped. Each packet
+         * carries its own nonce, so the next wanted one opens as before. Leave started/timing
+         * untouched so unauthenticated packets cannot fix /feedback's origin or dilute the
+         * decrypt average. */
+        if (a->unwanted_run++ == 0) {
+            LOGI(TAG, "audio stream type=%d not wanted: packets dropped without decrypting them "
+                      "from seq %u", a->type, sequence);
+            if (a->reorder)
+                ap_reorder_reset(a->reorder);
+            if (a->hold)
+                ap_playout_reset(a->hold);
+        }
+        a->unwanted++;
+        return false;
+    }
+    if (a->unwanted_run) {
+        LOGI(TAG, "audio stream type=%d wanted again: %u packets were dropped without decrypting "
+                  "them (%u in this stream)", a->type, a->unwanted_run, a->unwanted);
+        a->unwanted_run = 0;
+    }
+    if (ap_chacha_open(a->key, nonce, buf + 4, 8, payload, sealed, payload) != 0) {
+        if (a->auth_failures++ == 0) {
+            LOGW(TAG, "audio stream type=%d first decrypt failure", a->type);
+            cp_log_hex(CP_LOG_WARN, TAG, "audio wire packet", buf, (size_t)n, 64);
+        }
+        return false;
+    }
+    size_t len = sealed - AP_TAG_LEN;
+    a->decrypted++;
+    if (a->decrypted <= FIRST_PACKET_LOG_COUNT) {
+        LOGI(TAG, "audio stream type=%d packet=%u seq=%u sample=%u wireBytes=%d payloadBytes=%zu",
+             a->type, a->decrypted, sequence, sample, n, len);
+        cp_log_hex(CP_LOG_DEBUG, TAG, "audio payload head", payload, len, 16);
+    } else if (a->decrypted % PACKET_LOG_INTERVAL == 0) {
+        LOGD(TAG, "audio stream type=%d decrypted=%u authFailures=%u", a->type, a->decrypted,
+             a->auth_failures);
+    }
+    pthread_mutex_lock(&a->lock);
+    if (!a->started) {
+        a->started = true;
+        a->first_sample = sample;
+        a->origin_ns = ap_monotonic_ns();
+    }
+    pthread_mutex_unlock(&a->lock);
+    uint64_t dec_ns = timing_on ? ap_monotonic_ns() : 0;
+    if (a->reorder)
+        ap_reorder_put(a->reorder, sequence, sample, payload, len, ap_monotonic_ns());
+    else
+        deliver_packet(a, payload, len, sample, sequence);
+    if (timing_on && timing)
+        audio_timing_add(a, timing, rx_ns, dec_ns, ap_monotonic_ns(), sample, sequence, (size_t)n);
+    return true;
+}
+
+/* Asks the phone for the packets that are missing. */
+static void resend_ask(struct ap_audio *a)
+{
+    uint16_t seq;
+    unsigned n;
+    if (a->resend_off)
+        return;
+    if (a->resend_requests >= RESEND_GIVE_UP && !a->resend_replies) {
+        LOGW(TAG, "[ap-audio.resend_no_answer] audio stream type=%d: %lu requests for lost packets and no answer: no more "
+                  "are sent", a->type, a->resend_requests);
+        a->resend_off = true;
+        return;
+    }
+    while ((n = ap_reorder_missing(a->reorder, ap_monotonic_ns(), RESEND_AGAIN_MS, RESEND_ASKS, &seq)) > 0) {
+        const uint8_t req[8] = {0x80, 0x80 | RTCP_RESEND_REQUEST, 0, 1, (uint8_t)(seq >> 8), (uint8_t)seq,
+                                (uint8_t)(n >> 8), (uint8_t)n};
+        a->resend_requests++;
+        a->resend_asked += n;
+        if (a->resend_requests <= FIRST_PACKET_LOG_COUNT)
+            LOGI(TAG, "audio stream type=%d %u packets missing from seq %u: asking for them again", a->type, n, seq);
+        if (ap_net_sendto(a->control_fd, req, sizeof(req), &a->resend_peer) != 0 && a->resend_requests == 1)
+            LOGW(TAG, "audio stream type=%d resend request not sent", a->type);
+    }
+}
+
+/* Reads what came to the control port: packets sent again go the way of the others, the rest (sync) is dropped. */
+static void resend_take(struct ap_audio *a)
+{
+    uint8_t buf[4096] __attribute__((aligned(4)));
+    int n;
+    while ((n = ap_net_recvfrom(a->control_fd, buf, sizeof(buf), 0, NULL)) > 0) {
+        if ((buf[1] & 0x7f) != RTCP_RESEND_REPLY || n < RTCP_HEADER_LEN + MIN_PACKET)
+            continue;                  /* an answer without a packet: the phone no longer has it */
+        if (a->resend_replies++ == 0) {
+            LOGI(TAG, "audio stream type=%d the phone sends lost packets again: %d bytes", a->type, n);
+            cp_log_hex(CP_LOG_DEBUG, TAG, "audio resend reply", buf, (size_t)n, 32);
+        }
+        /* Only one that is still missing: a second answer, or one from before a pause, is not opened. */
+        if (ap_reorder_awaits(a->reorder, (uint16_t)((buf[RTCP_HEADER_LEN + 2] << 8) | buf[RTCP_HEADER_LEN + 3])) &&
+            take_packet(a, buf + RTCP_HEADER_LEN, n - RTCP_HEADER_LEN, NULL))
+            a->resend_used++;
+    }
+}
+
 static void *data_main(void *arg)
 {
     struct ap_audio *a = arg;
-    struct airplay_server *server = a->session->server;
     struct audio_timing timing;
     /* Word aligned: the AAD (buf + 4) and the sealed payload (buf + 12) take the
      * aligned fast paths of ap_chacha_aead.c. */
@@ -237,6 +367,7 @@ static void *data_main(void *arg)
     memset(&timing, 0, sizeof(timing));
     while (!atomic_load(&a->closed)) {
         int wait_ms = a->reorder ? ap_reorder_poll(a->reorder, ap_monotonic_ns()) : -1;
+        const bool gap = wait_ms >= 0;
         if (a->hold) {
             int64_t due = ap_playout_poll(a->hold, ap_monotonic_ns());
             if (due >= 0) {
@@ -247,82 +378,30 @@ static void *data_main(void *arg)
                     wait_ms = due_ms;
             }
         }
+        if (a->resend) {
+            if (gap)
+                resend_ask(a);
+            resend_take(a);
+            /* behind a gap an answer may come any time */
+            if (gap && !a->resend_off && wait_ms > RESEND_POLL_MS)
+                wait_ms = RESEND_POLL_MS;
+        }
         int n = ap_net_recvfrom(a->data_fd, buf, sizeof(buf),
                                 wait_ms > 0 && wait_ms < AP_POLL_MS ? wait_ms : AP_POLL_MS, NULL);
         if (n == AP_NET_CLOSED)
             break;
         if (n == AP_NET_TIMEOUT)
             continue;
-        /* the per-packet timing only feeds the 5 s timing line: nothing of it with logging off */
-        const int timing_on = CP_LOG_ON(CP_LOG_INFO);
-        uint64_t rx_ns = timing_on ? ap_monotonic_ns() : 0;
         if (n < MIN_PACKET) {
             LOGW(TAG, "audio stream type=%d short packet bytes=%d", a->type, n);
             continue;
         }
-        uint8_t nonce[AP_NONCE_LEN] = {0};
-        size_t sealed = (size_t)n - RTP_HEADER_LEN - NONCE_TAIL_LEN;
-        memcpy(nonce + 4, buf + n - NONCE_TAIL_LEN, NONCE_TAIL_LEN);
-        uint32_t sample = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
-                          ((uint32_t)buf[6] << 8) | buf[7];
-        uint16_t sequence = (uint16_t)((buf[2] << 8) | buf[3]);
-        uint8_t *payload = buf + RTP_HEADER_LEN;
-        if (server->cb.audio_wanted && !server->cb.audio_wanted(server->user, a->type)) {
-            /* Nobody plays it (cicplay: media without the route): the open is skipped. Each packet
-             * carries its own nonce, so the next wanted one opens as before. Leave started/timing
-             * untouched so unauthenticated packets cannot fix /feedback's origin or dilute the
-             * decrypt average. */
-            if (a->unwanted_run++ == 0) {
-                LOGI(TAG, "audio stream type=%d not wanted: packets dropped without decrypting them "
-                          "from seq %u", a->type, sequence);
-                if (a->reorder)
-                    ap_reorder_reset(a->reorder);
-                if (a->hold)
-                    ap_playout_reset(a->hold);
-            }
-            a->unwanted++;
-            continue;
-        }
-        if (a->unwanted_run) {
-            LOGI(TAG, "audio stream type=%d wanted again: %u packets were dropped without decrypting "
-                      "them (%u in this stream)", a->type, a->unwanted_run, a->unwanted);
-            a->unwanted_run = 0;
-        }
-        if (ap_chacha_open(a->key, nonce, buf + 4, 8, payload, sealed, payload) != 0) {
-            if (a->auth_failures++ == 0) {
-                LOGW(TAG, "audio stream type=%d first decrypt failure", a->type);
-                cp_log_hex(CP_LOG_WARN, TAG, "audio wire packet", buf, (size_t)n, 64);
-            }
-            continue;
-        }
-        size_t len = sealed - AP_TAG_LEN;
-        a->decrypted++;
-        if (a->decrypted <= FIRST_PACKET_LOG_COUNT) {
-            LOGI(TAG, "audio stream type=%d packet=%u seq=%u sample=%u wireBytes=%d payloadBytes=%zu",
-                 a->type, a->decrypted, sequence, sample, n, len);
-            cp_log_hex(CP_LOG_DEBUG, TAG, "audio payload head", payload, len, 16);
-        } else if (a->decrypted % PACKET_LOG_INTERVAL == 0) {
-            LOGD(TAG, "audio stream type=%d decrypted=%u authFailures=%u", a->type, a->decrypted,
-                 a->auth_failures);
-        }
-        pthread_mutex_lock(&a->lock);
-        if (!a->started) {
-            a->started = true;
-            a->first_sample = sample;
-            a->origin_ns = ap_monotonic_ns();
-        }
-        pthread_mutex_unlock(&a->lock);
-        uint64_t dec_ns = timing_on ? ap_monotonic_ns() : 0;
-        if (a->reorder)
-            ap_reorder_put(a->reorder, sequence, sample, payload, len, ap_monotonic_ns());
-        else
-            deliver_packet(a, payload, len, sample, sequence);
-        if (timing_on)
-            audio_timing_add(a, &timing, rx_ns, dec_ns, ap_monotonic_ns(), sample, sequence, (size_t)n);
+        take_packet(a, buf, n, &timing);
     }
     return NULL;
 }
 
+/* Not for a stream with resend: its data thread reads the control port. */
 static void *control_main(void *arg)
 {
     struct ap_audio *a = arg;
@@ -436,6 +515,8 @@ struct ap_audio *ap_audio_open(struct ap_session *s, int type, const struct ap_p
     a->control_fd = ap_net_udp_open(server->cfg.listen_address, &control_port);
     if (a->data_fd < 0 || a->control_fd < 0)
         goto fail;
+    uint64_t peer_control = 0;
+    ap_pl_get_uint(request, "controlPort", &peer_control);
     a->out_ms = server->cfg.buffered_lead_ms > 0 ? (unsigned)server->cfg.buffered_lead_ms : OUTPUT_BUFFER_MS;
     if (a->fmt.codec == AIRPLAY_AUDIO_AAC_LC && a->fmt.latency_ms >= (int)a->out_ms + HOLD_MIN_MS) {
         a->hold = ap_playout_new(&HOLD_OPS, a, type, a->fmt.sample_rate,
@@ -443,10 +524,16 @@ struct ap_audio *ap_audio_open(struct ap_session *s, int type, const struct ap_p
                                  (unsigned)a->fmt.latency_ms - a->out_ms, a->out_ms);
         if (!a->hold)
             goto fail;
+        if (peer_control > 0 && peer_control <= 65535 && a->fmt.latency_ms >= (int)a->out_ms + RESEND_WAIT_MS + HOLD_MIN_MS) {
+            a->resend = true;
+            a->resend_peer = s->peer;
+            ap_addr_set_port(&a->resend_peer, (int)peer_control);
+        }
     }
     if (a->fmt.codec != AIRPLAY_AUDIO_LPCM) {
         a->reorder = ap_reorder_new(a->hold ? &REORDER_TO_HOLD_OPS : &REORDER_OPS, a,
-                                    a->fmt.codec == AIRPLAY_AUDIO_OPUS ? REORDER_WAIT_OPUS_MS : REORDER_WAIT_MS);
+                                    a->fmt.codec == AIRPLAY_AUDIO_OPUS ? REORDER_WAIT_OPUS_MS
+                                    : a->resend ? RESEND_WAIT_MS : REORDER_WAIT_MS);
         if (!a->reorder)
             goto fail;
     }
@@ -458,6 +545,9 @@ struct ap_audio *ap_audio_open(struct ap_session *s, int type, const struct ap_p
          type, a->audio_type, codec_name(a->fmt.codec), a->fmt.sample_rate, a->fmt.channels,
          (unsigned long long)bits, a->fmt.latency_ms, (unsigned long long)connection_id, data_port,
          control_port);
+    if (a->resend)
+        LOGI(TAG, "audio stream type=%d lost packets are asked for again at the phone's control port %d (waited for %d ms)",
+             type, (int)peer_control, RESEND_WAIT_MS);
     if (a->hold)
         LOGI(TAG, "audio stream type=%d playout hold: units go on at their RTP time, the first %u ms after it came "
                   "(latencyMs %d less the output's %u ms buffer), not as they come (over Wi-Fi: in bursts)",
@@ -478,7 +568,8 @@ struct ap_audio *ap_audio_open(struct ap_session *s, int type, const struct ap_p
         pthread_mutex_destroy(&a->lock);
         goto fail;
     }
-    if (pthread_create(&a->control_thread, NULL, control_main, a) != 0) {
+    a->control_started = !a->resend && pthread_create(&a->control_thread, NULL, control_main, a) == 0;
+    if (!a->resend && !a->control_started) {
         atomic_store(&a->closed, true);
         pthread_join(a->data_thread, NULL);
         pthread_mutex_destroy(&a->lock);
@@ -566,7 +657,8 @@ void ap_audio_close(struct ap_audio *a)
     struct airplay_server *server = a->session->server;
     atomic_store(&a->closed, true);
     pthread_join(a->data_thread, NULL);
-    pthread_join(a->control_thread, NULL);
+    if (a->control_started)
+        pthread_join(a->control_thread, NULL);
     if (a->mic && server->cb.mic_close)
         server->cb.mic_close(server->user);
     if (server->cb.audio_close)
@@ -578,6 +670,9 @@ void ap_audio_close(struct ap_audio *a)
         LOGI(TAG, "audio stream type=%d reorder: %lu put back in order, %lu lost, %lu late or twice, "
                   "%lu sequence jumps, at most %u held", a->type, st->reordered, st->lost, st->late,
              st->resyncs, st->max_held);
+        if (a->resend_requests)
+            LOGI(TAG, "audio stream type=%d resend: %lu requests for %lu packets, %lu came, %lu in time", a->type,
+                 a->resend_requests, a->resend_asked, a->resend_replies, a->resend_used);
         ap_reorder_free(a->reorder);
     }
     if (a->hold) {

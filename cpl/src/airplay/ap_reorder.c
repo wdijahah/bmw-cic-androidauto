@@ -13,6 +13,10 @@ struct slot {
     size_t len, cap;
     uint64_t arrived_ns;
     uint8_t *data;
+    /* while the packet is missing: asked for (ap_reorder_missing) */
+    uint16_t asked_seq;
+    uint8_t asks;                      /* 0: asked_seq is not set */
+    uint64_t asked_ns;
 };
 
 struct ap_reorder {
@@ -53,8 +57,10 @@ void ap_reorder_free(struct ap_reorder *r)
 
 void ap_reorder_reset(struct ap_reorder *r)
 {
-    for (unsigned i = 0; i < AP_REORDER_SLOTS; i++)
+    for (unsigned i = 0; i < AP_REORDER_SLOTS; i++) {
         r->slots[i].used = false;
+        r->slots[i].asks = 0;
+    }
     r->held = 0;
     r->started = false;
 }
@@ -182,6 +188,41 @@ int ap_reorder_poll(struct ap_reorder *r, uint64_t now_ns)
         skip_gap(r);
     }
     return -1;
+}
+
+unsigned ap_reorder_missing(struct ap_reorder *r, uint64_t now_ns, unsigned again_ms, unsigned max_asks,
+                            uint16_t *seq)
+{
+    unsigned n = 0, held = r->held;
+    for (uint16_t at = r->next; held; at++) {
+        struct slot *s = slot_of(r, at);
+        bool ask = false;
+        if (s->used) {
+            held--;
+        } else {
+            if (s->asked_seq != at)
+                s->asks = 0;           /* that was an earlier packet in this slot */
+            ask = s->asks == 0 || (s->asks < max_asks && now_ns >= s->asked_ns + (uint64_t)again_ms * 1000000u);
+        }
+        if (!ask) {
+            if (n)
+                break;
+            continue;
+        }
+        if (n++ == 0)
+            *seq = at;
+        s->asked_seq = at;
+        s->asked_ns = now_ns;
+        s->asks++;
+    }
+    return n;
+}
+
+int ap_reorder_awaits(struct ap_reorder *r, uint16_t seq)
+{
+    const struct slot *s = slot_of(r, seq);
+    return r->started && (uint16_t)(seq - r->next) < AP_REORDER_SLOTS && !s->used && s->asks > 0 &&
+           s->asked_seq == seq;
 }
 
 /* ---------------- the playout hold (ap_reorder.h) ---------------- */

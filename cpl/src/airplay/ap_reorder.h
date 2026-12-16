@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AP_REORDER_SLOTS 32u           /* a power of two; 683 ms of AAC-LC at 48 kHz */
+#define AP_REORDER_SLOTS 64u           /* a power of two; 1365 ms of AAC-LC at 48 kHz */
 #define AP_REORDER_MAX_PAYLOAD 4096u
 
 struct ap_reorder;
@@ -39,6 +39,13 @@ void ap_reorder_put(struct ap_reorder *r, uint16_t seq, uint32_t timestamp, cons
 /* Gives up a gap that is old enough. Returns the ms until it must be called again (>= 1), or -1
  * while nothing is held. */
 int ap_reorder_poll(struct ap_reorder *r, uint64_t now_ns);
+/* For asking the sender again: the first run of packets that are missing before a held one, were asked
+ * for fewer than max_asks times and not within the last again_ms. Marks them as asked for and returns how
+ * many there are from *seq on, or 0. Call it until it returns 0. */
+unsigned ap_reorder_missing(struct ap_reorder *r, uint64_t now_ns, unsigned again_ms, unsigned max_asks,
+                            uint16_t *seq);
+/* 1 if packet seq is missing and was asked for, else 0 (it came, was given up, or the sequence started anew). */
+int ap_reorder_awaits(struct ap_reorder *r, uint16_t seq);
 /* Drops what is held; the next packet starts the sequence anew. */
 void ap_reorder_reset(struct ap_reorder *r);
 

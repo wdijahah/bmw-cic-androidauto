@@ -434,7 +434,7 @@ static struct ap_pl *setup_data(struct ap_session *s, const struct ap_pl *stream
 static struct ap_pl *setup_streams(struct ap_session *s, const struct ap_pl *streams)
 {
     static const char *const known[] = {"type",           "streamConnectionID", "audioType",
-                                        "audioFormat",    "audioLatencyMs",     "dataPort",
+                                        "audioFormat",    "audioLatencyMs",     "dataPort",       "controlPort",
                                         "clientTypeUUID", "seed",               "shk",
                                         "ct",             "spf",                "clientID",
                                         NULL};
