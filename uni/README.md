@@ -22,7 +22,11 @@ UNIINSTALL.TXT        the report of the last run (each package's own report is a
 ```
 
 Either package may be left out: an empty `PKG/AA` or `PKG/CPL` is skipped. A zip extracted into its own
-subfolder (`PKG/AA/AAPlugin-1.2-usb/...`) is found too.
+subfolder (`PKG/AA/AAPlugin-1.2-usb/...`) is found too, but only when it is the only one: with two such
+subfolders nothing is installed from that slot (`UNI_MANY_PACKAGES`).
+
+Also written to the stick root: `AASPLASH.TXT` (log of AAPlugin's progress screen, whose path is fixed) and
+`CPLSET/` (see below).
 
 ## Setup and updates
 
@@ -34,25 +38,38 @@ subfolder (`PKG/AA/AAPlugin-1.2-usb/...`) is found too.
 
 To update a plugin, delete everything in its `PKG/` folder except `README.txt` and extract the new zip there.
 Extracting over the old files leaves files the new version no longer has, which the installers may still act
-on (e.g. an old `h264blob_*.bin`). The stick root and the other package are left alone.
+on (e.g. an old `h264blob_*.bin`). The stick root and the other package are left alone. The package's logs
+(`AALOGS/`, `CPLOGS/`, `AADUMP/`, ...) are in its folder: copy them off first if you need them.
 
 ## Your files
 
 The packages' installers read everything from their own folder, so before each run the universal installer
-copies your files from the stick root into the package folder:
+copies your files from the stick root into the package folder. What it copied is listed in
+`PKG/AA/UNISET.LST` and `PKG/CPL/UNIUSER.LST` and deleted again at the start of the next run, so a file you
+delete from the root is gone for the installer too. Anything else in `PKG/` is never deleted by it.
 
-* **AA**: `AAHU.CRT` + `AAHU.KEY` (only when both are on the root; otherwise a copy shipped in the AA zip, or
-  the one already on the CIC, is used). The settings `geom.txt keymap.txt vlead_ms.txt video.txt driver.txt
-  gps.txt fullscreen.txt` (any letter case, as AAPlugin accepts them) and every file in `AASET/` (except
-  `*.sh`). The AA installer's own rule still applies: **a setting that is not on the stick is removed from
-  the CIC** (its built-in default applies). Settings copied by the last run are taken back first
-  (`PKG/AA/UNISET.LST`), so deleting a setting from the root removes it from the car too.
-* **CarPlay**: `MFI/certificate.p7b` + `MFI/identity.pk8` (only when both are on the root). `CPLSET/`: when the
-  root has none, it is made from the package's `CPLSET/` (the defaults), so you edit it on the root and it is
-  kept across updates. Before the run the package's `CPLSET/` becomes a copy of the root's, after the run the
-  root's becomes a copy of the package's (the installer renames a one-shot switch such as `aecrec.on` to
-  `aecrec.used`; that is kept). CarPlay's rule applies as well: a switch of its list that is not in `CPLSET/`
-  is removed from the CIC. The OEM icons (`ICONS/`) come from the package.
+* **AA**:
+  * `AAHU.CRT` + `AAHU.KEY`, when both are on the root. Without them, a copy shipped inside the AA zip (if it
+    has one) or the certificate already on the CIC is used.
+  * Every file in `AASET/`, except `*.sh` and names the AA package already has (`UNI_AA_SETTING_REFUSED`).
+  * The settings `geom.txt keymap.txt vlead_ms.txt video.txt driver.txt gps.txt fullscreen.txt` from the
+    root (any letter case, as AAPlugin accepts them), unless `AASET/` has the same one (`AASET/` wins).
+  * If a copy fails, AA is not installed in that run (`UNI_AA_SETTING_FAILED`), so a setting is never
+    removed from the car by mistake.
+  * The AA installer's own rule still applies: **a setting that is not on the stick is removed from the CIC**
+    (its built-in default applies).
+* **CarPlay**:
+  * `MFI/certificate.p7b` + `MFI/identity.pk8`, when both are on the root.
+  * `CPLSET/`: when the root has none, it is made from the package's `CPLSET/` (the defaults), so you edit it
+    on the root and it is kept across updates. Before the run the package's `CPLSET/` becomes a copy of the
+    root's, after the run the root's becomes a copy of the package's (the installer renames a one-shot switch
+    such as `aecrec.on` to `aecrec.used`; that is kept). CarPlay's rule applies as well: a switch of its list
+    that is not in `CPLSET/` is removed from the CIC.
+  * Because the root `CPLSET/` wins, **default switches added by a later CarPlay release are not picked up**.
+    After updating `PKG/CPL`, compare the root `CPLSET/` with `PKG/CPL/CPLSET/` as extracted from the new zip
+    (before plugging the stick in), or delete the root `CPLSET/` to start again from the new defaults and redo
+    your own changes.
+  * The OEM icons always come from the package (`PKG/CPL/ICONS/`); an `ICONS/` folder on the root is ignored.
 
 Copies of the certificate, key and MFi identity end up in `PKG/AA` and `PKG/CPL/MFI`: treat the whole stick
 as private.
@@ -83,7 +100,10 @@ At the end it restarts the CIC once if an installer asked for it (with the first
 run after the restart finds everything installed.
 
 AAPlugin's progress screen (`aapsplash`) quits when `/fs/usb0/AAP` is missing; the installer creates that
-folder (empty) for the AA run and removes it at the end.
+folder (empty) for the AA run and removes it at the end (only if it is empty). When AA ended well and CarPlay
+follows, the screen shows `50 INSTALLING CARPLAY` during the CarPlay run (instead of AA's `100`, which would
+hand back to the HMI after 8 s), then `100 DONE - RESTARTING CIC`, `100 ALREADY UP TO DATE` or a CarPlay
+error. aapsplash quits on its own 240 s after it started, so a long run ends without the screen.
 
 ## Recovery
 
@@ -106,9 +126,11 @@ Check it in the car (below).
 python3 uni/tools/build.py [--out DIR]     (DIR defaults to uni/out)
 ```
 
-Needs the QNX Momentics 6.3 SH4 toolchain (`QNX_HOST`, `QNX_TARGET`, as for `aa/tools/build.py`) for
-`UNI/unish` and uses `aa/tools/encdec_sh.py` for `copie_scr.sh`. Result: `DIR/usb/` and
-`DIR/cic_universal-stick.zip`.
+Needs the QNX Momentics 6.3 SH4 toolchain for `UNI/unish`: set `QNX_HOST` and `QNX_TARGET` (defaults
+`C:/QNX630/host/win32/x86` and `C:/QNX630/target/qnx6`, as in `aa/tools/build.py`; for a 6.3.2 install e.g.
+`QNX_HOST=C:/QNX632/host/win32/x86`, `QNX_TARGET=C:/QNX632/target/qnx6`). Uses `aa/tools/encdec_sh.py` for
+`copie_scr.sh`. The version shown in `UNIINSTALL.TXT` is the date of the last commit touching `uni/`
+(`YYYY.M.D`; today's date outside git). Result: `DIR/usb/` and `DIR/cic_universal-stick.zip`.
 
 ## Tests in the car (not done yet)
 
@@ -121,8 +143,10 @@ Needs the QNX Momentics 6.3 SH4 toolchain (`QNX_HOST`, `QNX_TARGET`, as for `aa/
 6. `mkdir` of `PKG/AA/AALOGS` and `PKG/AA/AADUMP` (AA uses `mkdir -p`, one level deeper than on its own stick).
 7. AA settings: `geom.txt` on the root is installed; deleted from the root, it is removed from the CIC.
 8. `aecrec.on` in the root `CPLSET/` becomes `aecrec.used` on the root after the run.
-9. The CarPlay recovery zip extracted into `PKG/CPL`: `UNI_REFUSED`, nothing uninstalled.
+9. The CarPlay recovery zip extracted into an empty `PKG/CPL`: `UNI_NOT_AN_INSTALLER`; extracted over a
+   CarPlay package (its `copie_scr.sh` replaced): `UNI_REFUSED`. Nothing uninstalled either way.
 10. A zip extracted into a subfolder of `PKG/AA`: found (`UNI_PACKAGE_IN_SUBFOLDER`).
+11. Both packages: the progress screen shows `50 INSTALLING CARPLAY` during the CarPlay run, then the final text.
 
 ## Licence
 

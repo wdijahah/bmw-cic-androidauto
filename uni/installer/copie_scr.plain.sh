@@ -9,6 +9,7 @@
 #  2. Copies the user's own files from the stick root into the package folder: AAHU.CRT/AAHU.KEY and the AA
 #     settings (geom.txt ... at the root, or anything in AASET/); MFI/ and CPLSET/ for CarPlay (CPLSET/ is
 #     seeded from the package when the root has none, and the package's installer changes are copied back).
+#     What it copied is listed (PKG/AA/UNISET.LST, PKG/CPL/UNIUSER.LST) and deleted again on the next run.
 #  3. Decodes the package's own copie_scr.sh to /tmp with UNI/unish, which checks it is that package's
 #     installer, points its USB= line at the package folder and turns its reboot into a request
 #     (uni_rb: /tmp/uni_reboot). Runs it with ksh in its own process and logs its exit code and its report.
@@ -39,7 +40,8 @@ SH=/bin/ksh
 [ -x "$SH" ] || SH=ksh
 # The AA settings AAPlugin reads from its stick root (aa/installer/copie_scr.plain.sh).
 AASETS="geom keymap vlead_ms video driver gps fullscreen"
-MADEAAP=0
+SPLASH=0
+URC=
 
 # One level only: the CIC's mkdir -p walks up to /mnt and fails there.
 mkdir1() {
@@ -66,74 +68,119 @@ mirror() {
     return 0
 }
 
-# pkgdir P: D = the folder of package slot P (PKG/P, or a single subfolder holding copie_scr.sh).
+# pkgdir P: D = the folder of package slot P: PKG/P, or the one subfolder of PKG/P holding copie_scr.sh.
+# Returns 1 when there is none, 2 when more than one subfolder has one (nothing is guessed).
 pkgdir() {
     D="$USB/PKG/$1"
     [ -f "$D/copie_scr.sh" ] && return 0
+    D=
     for S in "$USB/PKG/$1"/*; do
         [ -f "$S/copie_scr.sh" ] || continue
+        if [ -n "$D" ]; then
+            echo "UNI_MANY_PACKAGES PKG/$1 ($D and $S): keep only one, nothing installed from PKG/$1"
+            D=
+            return 2
+        fi
         D=$S
-        echo "UNI_PACKAGE_IN_SUBFOLDER $D"
-        return 0
     done
+    [ -n "$D" ] || return 1
+    echo "UNI_PACKAGE_IN_SUBFOLDER $D"
+    return 0
+}
+
+# takeback DIR LIST: delete the files the last run copied into DIR (named in DIR/LIST), start a new LIST.
+# So a file deleted from the stick root is also gone from the package folder.
+takeback() {
+    if [ -f "$1/$2" ]; then
+        while read N; do
+            case "$N" in
+            "" | .* | */.* | /* | */*/*) continue ;;
+            MFI/*) ;;
+            */*) continue ;;
+            esac
+            rm -f "$1/$N"
+        done <"$1/$2"
+        rm -f "$1/$2"
+    fi
+    # in a subshell: a failed redirection of the special builtin ':' would end this shell
+    (: >"$1/$2") 2>/dev/null || {
+        echo "UNI_LIST_FAILED $1/$2 (stick read-only or full?)"
+        return 1
+    }
+    return 0
+}
+
+# ucopy DIR LIST SRC NAME: copy SRC to DIR/NAME, named in DIR/LIST first; a failed copy is deleted.
+ucopy() {
+    echo "$4" >>"$1/$2" || return 1
+    cp "$3" "$1/$4" && return 0
+    rm -f "$1/$4"
     return 1
 }
 
 # aa_user DIR: certificate and settings from the stick root (and AASET/) into the AA package folder.
-# The settings copied there by the last run are taken back first (UNISET.LST), so a setting deleted
-# from the stick root is also gone for the installer (which then removes it from the CIC, as AAPlugin does).
+# What the last run copied there is taken back first (UNISET.LST), so a setting deleted from the stick root
+# is also gone for the installer (which then removes it from the CIC, as AAPlugin does). Any failed copy
+# skips AA (the installer would otherwise remove that setting from the CIC).
 aa_user() {
+    typeset -u BU
+    takeback "$1" UNISET.LST || return 1
     if [ -f "$USB/AAHU.CRT" ] && [ -f "$USB/AAHU.KEY" ]; then
-        cp "$USB/AAHU.CRT" "$1/AAHU.CRT" && cp "$USB/AAHU.KEY" "$1/AAHU.KEY" || {
+        ucopy "$1" UNISET.LST "$USB/AAHU.CRT" AAHU.CRT && ucopy "$1" UNISET.LST "$USB/AAHU.KEY" AAHU.KEY || {
             echo "UNI_AA_CERT_COPY_FAILED"
             return 1
         }
         echo "UNI_AA_CERT (AAHU.CRT + AAHU.KEY from the stick root)"
     fi
-    if [ -f "$1/UNISET.LST" ]; then
-        while read N; do
-            case "$N" in "" | */* | .*) continue ;; esac
-            rm -f "$1/$N"
-        done <"$1/UNISET.LST"
-        rm -f "$1/UNISET.LST"
-    fi
-    : >"$1/UNISET.LST" || {
-        echo "UNI_AA_SETTINGS_FAILED (stick read-only or full?)"
-        return 1
-    }
-    for N in $AASETS; do
-        typeset -u U=$N
-        for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
-            [ -f "$S" ] || continue
-            cp "$S" "$1/$N.txt" && echo "$N.txt" >>"$1/UNISET.LST" && echo "UNI_AA_SETTING $N.txt"
-            break
-        done
-    done
+    # AASET/ first: it wins over a setting of the same name on the root.
     if [ -d "$USB/AASET" ]; then
         for S in "$USB/AASET"/*; do
             [ -f "$S" ] || continue
             B=${S##*/}
-            case "$B" in
-            *.sh | *.SH | *.Sh | *.sH | UNISET.LST | uniset.lst)
+            BU=$B
+            case "$BU" in
+            *.SH | UNISET.LST | UNIUSER.LST)
                 echo "UNI_AA_SETTING_REFUSED $B"
                 continue
                 ;;
             esac
-            [ -d "$1/$B" ] && {
-                echo "UNI_AA_SETTING_REFUSED $B (a folder of the package)"
+            if [ -f "$1/$B" ] || [ -d "$1/$B" ]; then
+                echo "UNI_AA_SETTING_REFUSED $B (the package has a file or folder of that name)"
                 continue
+            fi
+            ucopy "$1" UNISET.LST "$S" "$B" || {
+                echo "UNI_AA_SETTING_FAILED $B"
+                return 1
             }
-            cp "$S" "$1/$B" && echo "$B" >>"$1/UNISET.LST" && echo "UNI_AA_SETTING $B (AASET/)"
+            echo "UNI_AA_SETTING $B (AASET/)"
         done
     fi
+    for N in $AASETS; do
+        typeset -u U=$N
+        for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
+            [ -f "$S" ] || continue
+            if [ -f "$1/$N.txt" ]; then
+                echo "UNI_AA_SETTING_KEPT $N.txt (from AASET/ or the package; ${S##*/} on the root not used)"
+                break
+            fi
+            ucopy "$1" UNISET.LST "$S" "$N.txt" || {
+                echo "UNI_AA_SETTING_FAILED $N.txt"
+                return 1
+            }
+            echo "UNI_AA_SETTING $N.txt"
+            break
+        done
+    done
     return 0
 }
 
 # cpl_user DIR: MFi identity and CPLSET/ from the stick root into the CarPlay package folder.
+# The MFi files the last run copied are taken back first (UNIUSER.LST).
 cpl_user() {
+    takeback "$1" UNIUSER.LST || return 1
     if [ -f "$USB/MFI/certificate.p7b" ] && [ -f "$USB/MFI/identity.pk8" ]; then
-        mkdir1 "$1/MFI" && cp "$USB/MFI/certificate.p7b" "$1/MFI/certificate.p7b" &&
-            cp "$USB/MFI/identity.pk8" "$1/MFI/identity.pk8" || {
+        mkdir1 "$1/MFI" && ucopy "$1" UNIUSER.LST "$USB/MFI/certificate.p7b" MFI/certificate.p7b &&
+            ucopy "$1" UNIUSER.LST "$USB/MFI/identity.pk8" MFI/identity.pk8 || {
             echo "UNI_CPL_MFI_COPY_FAILED"
             return 1
         }
@@ -179,12 +226,13 @@ run() {
     S2='\nUSB="${UNI_PKG:?}"\n'
     T1=' sysreboot\n'
     T2=' uni_noreboot >/dev/null 2>&1; uni_rb\n'
-    PRE='uni_rb() { echo UNI_REBOOT_DEFERRED; : >/tmp/uni_reboot; }\n'
+    PRE='uni_rb() { echo UNI_REBOOT_DEFERRED; echo 1 >/tmp/uni_reboot; }\n'
     OUT=$("$H" dec "$2/copie_scr.sh" "$T" -r "$REQ" -s "$S1" "$S2" -t "$T1" "$T2" -p "$PRE")
     RC=$?
     echo "$OUT"
     if [ "$RC" != 0 ]; then
         echo "UNI_REFUSED $1 $2/copie_scr.sh (unish rc=$RC): not installed"
+        URC=refused
         rm -f "$T"
         return 1
     fi
@@ -198,6 +246,7 @@ run() {
     "$SH" "$T" </dev/null
     RC=$?
     rm -f "$T"
+    URC=$RC
     echo "UNI_DONE $1 rc=$RC"
     if [ -f "$ILOG" ]; then
         echo "---- $ILOG"
@@ -208,12 +257,23 @@ run() {
     return 0
 }
 
+# AAPlugin's progress screen (aapsplash, started by the AA installer) reads /tmp/aap_progress
+# ("<percent> <text>" or "ERR <text>") and quits 8 s after 100 or ERR, or when /fs/usb0/AAP is missing.
+prog() {
+    [ "$SPLASH" = 1 ] && echo "$*" >/tmp/aap_progress
+}
+
 DONE=
 for P in AA CPL; do
-    if ! pkgdir "$P"; then
+    pkgdir "$P"
+    case $? in
+    0) ;;
+    1)
         echo "UNI_NO_PACKAGE PKG/$P"
         continue
-    fi
+        ;;
+    *) continue ;;
+    esac
     if [ -d "$D/AAP" ]; then
         K=AA
     elif [ -d "$D/CPL" ]; then
@@ -234,19 +294,43 @@ for P in AA CPL; do
             echo "UNI_SKIPPED AA (user files)"
             continue
         }
-        # AAPlugin's progress screen (aapsplash) quits when /fs/usb0/AAP is missing: give it one.
-        if [ ! -d "$USB/AAP" ] && mkdir "$USB/AAP"; then MADEAAP=1; fi
+        # aapsplash quits when /fs/usb0/AAP is missing: give it one (empty, removed at the end).
+        [ -d "$USB/AAP" ] || mkdir "$USB/AAP"
         run AA "$D"
+        # AA ended well and its splash is up (showing 100): keep it up for CarPlay below.
+        [ "$URC" = 0 ] && [ -f /tmp/aap_progress ] && SPLASH=1
     else
-        cpl_user "$D" || {
+        prog "50 INSTALLING CARPLAY"
+        if ! cpl_user "$D"; then
             echo "UNI_SKIPPED CPL (user files)"
+            prog "ERR CARPLAY NOT INSTALLED - SEE UNIINSTALL.TXT"
             continue
-        }
-        run CPL "$D" && cpl_back "$D"
+        fi
+        if run CPL "$D"; then
+            cpl_back "$D"
+        fi
+        [ "$URC" = 0 ] || prog "ERR CARPLAY ERROR $URC - SEE UNIINSTALL.TXT"
     fi
 done
 
-[ "$MADEAAP" = 1 ] && rmdir "$USB/AAP"
+flush
+if [ "$SPLASH" = 1 ]; then
+    # an ERR line written above stays; otherwise the final state, shown for a moment
+    read L </tmp/aap_progress
+    case "$L" in
+    ERR*) ;;
+    *)
+        if [ -f "$RB" ]; then
+            prog "100 DONE - RESTARTING CIC"
+        else
+            prog "100 ALREADY UP TO DATE"
+        fi
+        ;;
+    esac
+    sleep 4
+fi
+# only removes it when empty (the folder made for aapsplash above); the splash then quits
+rmdir "$USB/AAP" 2>/dev/null
 flush
 if [ -f "$RB" ]; then
     rm -f "$RB"

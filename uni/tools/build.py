@@ -39,7 +39,19 @@ AA = REPO / 'aa'
 sys.path.insert(0, str(AA / 'tools'))
 from encdec_sh import transform  # noqa: E402
 
-UNI_VERSION = '2026.12.16'
+def uni_version():
+    """YYYY.M.D of the last commit touching uni/ (today's date when git or the history is not there)."""
+    try:
+        r = subprocess.run(['git', 'log', '-1', '--format=%cs', '--', '.'], cwd=ROOT,
+                           capture_output=True, text=True, timeout=30)
+        y, m, d = (int(x) for x in r.stdout.strip().split('-'))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        t = time.localtime()
+        y, m, d = t.tm_year, t.tm_mon, t.tm_mday
+    return f'{y}.{m}.{d}'
+
+
+UNI_VERSION = uni_version()
 
 PKG_README = {
     'AA': ('Android Auto package (AAPlugin)\r\n'
