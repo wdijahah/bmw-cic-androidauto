@@ -6,8 +6,9 @@ and the DM642 DSP c64avc H.264 decoder/shim blobs (com/c64avc/) are licensed
 under the GNU General Public License, version 3 (cpl/LICENSE and
 com/c64avc/LICENSE; LICENSE in the release zip), except for the separately
 licensed third-party components listed below. The GPL covers those two
-directories only: aa/ (AAPlugin) and cpl/src/dsp/ are under PolyForm
-Noncommercial 1.0.0, com/wireless/realtek/ under Realtek's firmware licence.
+directories only: aa/ (AAPlugin), cpl/src/dsp/ and uni/ (the universal install
+stick, uni/NOTICE.md) are under PolyForm Noncommercial 1.0.0,
+com/wireless/realtek/ under Realtek's firmware licence.
 
 Third-party components and notices
 ==================================

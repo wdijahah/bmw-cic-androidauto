@@ -7,8 +7,16 @@ Each plugin's README says how to build it.
 | ------------------------------------- | ------------------------------------------------------- |
 | [`aa/`](aa/README.md)                 | AAPlugin: Android Auto                                  |
 | [`cpl/`](cpl/README.md)               | CPPlugin: Apple CarPlay                                 |
+| [`uni/`](uni/README.md)               | Universal install stick: both plugins from one stick    |
 | [`com/c64avc/`](com/c64avc/README.md) | H.264 High-profile decoder blob for the CIC's DM642 DSP |
 | `com/wireless/realtek/`               | Realtek's RTL8821CU Wi-Fi and Bluetooth firmware        |
+
+## One stick for both
+
+The [universal install stick](uni/README.md) installs Android Auto and CarPlay together. Its installer never
+changes: extract the AA release zip into `PKG/AA` and the CarPlay release zip into `PKG/CPL`, unmodified, and
+keep your own files (AA certificate, MFi identity, settings) at the stick root. Updating a plugin means only
+replacing its folder's contents.
 
 Clone with `--recurse-submodules` (or run `git submodule update --init --recursive` after a plain clone).
 
@@ -23,5 +31,5 @@ Code the CIC (`CIC` / `HU_CIC`, e.g. with NCS Expert on E-series or E-Sys / Bimm
 
 Leave `MIC_OVER_MOST` set to match your car's microphone wiring (`aktiv` if the microphone connects through Combox/TCU/ULF over MOST, `nicht_aktiv` if wired directly to the CIC).
 
-Licences are per directory: `aa/LICENSE.md`, `cpl/LICENSE`, `com/c64avc/LICENSE`,
+Licences are per directory: `aa/LICENSE.md`, `cpl/LICENSE`, `uni/LICENSE.md`, `com/c64avc/LICENSE`,
 `com/wireless/realtek/LICENCE.rtlwifi-firmware.txt`; `NOTICE` lists the third-party components.
