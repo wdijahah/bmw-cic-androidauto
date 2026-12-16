@@ -1331,7 +1331,7 @@ typedef struct { int pid; uint64_t ns; char name[PR_NAME]; } pr_ent;
 typedef struct { int tid, prio, state; uint64_t ns; } pr_thr;
 static unsigned g_procs_s;  /* procs=N: seconds between listings; 0 = off */
 static const char *const k_pr_watch[] = { "io-usb", "dev-dspipc", "devb-eide*", "io-fs*", "mme", "qdb", "CicHighEceUsaSecond",
-    "CicHighEceUsaRoot", "HmiMain", "cicaalive" };
+    "CicHighEceUsaRoot", "CicHighAsnSecond", "CicHighAsnRoot", "HmiMain", "cicaalive" };
 static const char *const k_pr_threads[] = { "io-usb", "dev-dspipc", "HmiMain" };
 static struct {
     pr_ent prev[PR_N], cur[PR_N]; int nprev; int have, idle_ok; uint64_t at, idle;
