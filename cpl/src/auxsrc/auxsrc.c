@@ -32,6 +32,8 @@
 #include <unistd.h>
 
 #define SECOND "CicHighEceUsaSecond"
+/* China CIC HIGH (F-series, e.g. B1203-490-1215A): same Second, different executable name. */
+#define SECOND_CN "CicHighAsnSecond"
 #define MAX_MAPS 2048
 #define AUXSRC_PRIO 9
 static FILE *g_log;
@@ -100,7 +102,8 @@ static int second_pid(u32 *base) {
       const char *s;
       u.room[sizeof u - 1] = 0;
       s = strrchr(u.i.path, '/');
-      if (!strcmp(s ? s + 1 : u.i.path, SECOND)) {
+      if (!strcmp(s ? s + 1 : u.i.path, SECOND) ||
+          !strcmp(s ? s + 1 : u.i.path, SECOND_CN)) {
         ++seen;
         pid = p;
         *base = (u32)u.i.vaddr;
