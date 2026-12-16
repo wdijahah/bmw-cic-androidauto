@@ -4,7 +4,11 @@
  * SETUP has told us its timing port, send our own every second and slew a local
  * clock towards the phone's. The synchronised time stamps /feedback replies.
  */
+#include <errno.h>
 #include <math.h>
+#ifdef __QNXNTO__
+#include <sched.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -67,6 +71,37 @@ int ap_thread_prio(void)
 }
 
 #define DECODER_STACK_BYTES (256 * 1024)
+/* Above HmiMain's priority-12 UI threads (matching the DRA300 audio writer) and below Root (14). */
+#define DECODER_PRIO 13
+
+#ifdef __QNXNTO__
+struct decoder_start {
+    void *(*main)(void *);
+    void *arg;
+};
+
+static void *decoder_thread_main(void *p)
+{
+    struct decoder_start start = *(struct decoder_start *)p;
+    free(p);
+    struct sched_param sp;
+    int policy = -1, was, rc;
+    memset(&sp, 0, sizeof(sp));
+    pthread_getschedparam(pthread_self(), &policy, &sp);
+    was = sp.sched_priority;
+    if (was < DECODER_PRIO) {
+        sp.sched_priority = DECODER_PRIO;
+        rc = pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+        pthread_getschedparam(pthread_self(), &policy, &sp);
+        if (rc)
+            LOGW(TAG, "audio decoder priority %d refused (rc %d): stays at %d (policy %d)",
+                 DECODER_PRIO, rc, sp.sched_priority, policy);
+        else
+            LOGI(TAG, "audio decoder priority %d -> %d (policy %d)", was, sp.sched_priority, policy);
+    }
+    return start.main(start.arg);
+}
+#endif
 
 int ap_decoder_thread_create(pthread_t *thread, void *(*main)(void *), void *arg)
 {
@@ -75,8 +110,22 @@ int ap_decoder_thread_create(pthread_t *thread, void *(*main)(void *), void *arg
     if (rc != 0)
         return rc;
     rc = pthread_attr_setstacksize(&attr, DECODER_STACK_BYTES);
-    if (rc == 0)
+    if (rc == 0) {
+#ifdef __QNXNTO__
+        struct decoder_start *st = malloc(sizeof(*st));
+        if (!st) {
+            rc = ENOMEM;
+        } else {
+            st->main = main;
+            st->arg = arg;
+            rc = pthread_create(thread, &attr, decoder_thread_main, st);
+            if (rc != 0)
+                free(st);
+        }
+#else
         rc = pthread_create(thread, &attr, main, arg);
+#endif
+    }
     pthread_attr_destroy(&attr);
     return rc;
 }

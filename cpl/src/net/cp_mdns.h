@@ -25,6 +25,17 @@ struct cp_mdns_ctrl {
     uint8_t addr[16];   /* where the answer came from; IPv4 in the first 4 bytes */
 };
 
+/* Another service on the same host (e.g. a screen mirroring receiver beside CarPlay): its own instance, port and
+ * TXT record. Answered and announced in packets of its own, after the main service's. */
+#define CP_MDNS_EXTRA_MAX 2
+struct cp_mdns_extra {
+    char service[16];  /* "_airplay" or "_raop": "._tcp.local" is added */
+    char instance[96]; /* instance label */
+    uint16_t port;
+    uint8_t txt[512];  /* TXT rdata: length-prefixed "key=value" strings */
+    uint16_t txt_len;
+};
+
 struct cp_mdns_cfg {
     char instance_name[64]; /* e.g. "My BMW" */
     char hostname[64];      /* sanitized label without ".local.", e.g. "My-BMW" (auto if empty) */
@@ -43,6 +54,8 @@ struct cp_mdns_cfg {
     /* Each answer that carries the phone's control service with its port. Called with the lwIP core lock held. */
     void (*on_ctrl)(void *user, const struct cp_mdns_ctrl *ctrl);
     void *user;
+    struct cp_mdns_extra extra[CP_MDNS_EXTRA_MAX];
+    int extra_count;
 };
 
 /* Sanitizes an arbitrary car name ("My BMW") into a valid mDNS hostname label ("My-BMW"). */
@@ -59,6 +72,13 @@ size_t cp_mdns_build_announce(const struct cp_mdns_cfg *cfg, uint32_t ttl, uint8
  * Returns 0 if no response is needed. */
 size_t cp_mdns_handle_query(const struct cp_mdns_cfg *cfg, const uint8_t *pkt, size_t len,
                             uint8_t *out, size_t out_cap, int *unicast);
+
+/* The same for extra service i (cfg->extra[i]): PTR, SRV, TXT, and A/AAAA with the SRV. 0: nothing asked of it. */
+size_t cp_mdns_handle_query_extra(const struct cp_mdns_cfg *cfg, int i, const uint8_t *pkt, size_t len,
+                                  uint8_t *out, size_t out_cap, int *unicast);
+/* The announcement of extra service i (ttl 0: its goodbye). */
+size_t cp_mdns_build_announce_extra(const struct cp_mdns_cfg *cfg, int i, uint32_t ttl, uint8_t *out,
+                                    size_t out_cap);
 
 /* Builds the question for the phone's control service: PTR _carplay-ctrl._tcp.local, or with an instance its SRV. */
 size_t cp_mdns_build_ctrl_query(const char *instance, uint8_t *out, size_t out_cap);

@@ -15,7 +15,8 @@ typedef struct {
     uint32_t magic, size;
     volatile uint32_t wpos, rpos;     /* byte offsets in data[] */
     volatile uint32_t reader_pid;     /* set by cicaalive while attached, 0 when gone */
-    volatile uint32_t want_idr;       /* reader asks producer for a fresh IDR */
+    volatile uint32_t want_idr;       /* reader asks producer for a fresh IDR: 1 references lost, 2 only behind
+                                       * (catching up); a host that reads any non-zero value as an ask is served */
     volatile uint32_t cfg_gen, cfg_len;
     volatile uint32_t frames_in, frames_drop, width, height;
     uint8_t cfg[RING_CFGMAX];         /* avcC */

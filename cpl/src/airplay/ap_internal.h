@@ -80,6 +80,19 @@ struct airplay_server {
      * a later session on this server starts at rest. */
     int tilt_x, tilt_y, tilt_session;
     atomic_int night_mode; /* -1 unknown, else the last requested value */
+
+    /* Main screen streams set up so far, by any session (counted in SETUP; only
+     * a changed value matters). */
+    atomic_int screen_setups;
+    /* airplay_screen_back's thread. back_lock (initialised in airplay_start) guards back_thread and back_started;
+     * back_cancel asks a running one to stop. */
+    pthread_mutex_t back_lock;
+    pthread_t back_thread;
+    bool back_started;
+    atomic_bool back_cancel;
+    atomic_bool back_running; /* from airplay_screen_back until its thread ends (back, failed or stopped) */
+    int back_wait_ms; /* tests: every attempt's wait for SETUP 110 (0: the attempt's own) */
+    int back_delay_ms; /* tests: the wait before the first attempt (0: BACK_DELAY_MS) */
 };
 
 /* Pair-setup state (PairSetup). */
@@ -129,6 +142,8 @@ struct ap_session {
 
     struct ap_screen *screen;
     struct ap_screen *alt_screen; /* instrument cluster */
+    atomic_bool screen_open;      /* main screen stream currently open */
+    atomic_bool screen_taken;     /* accessory took Main Screen via changeModes */
     struct ap_audio *audio[AP_MAX_AUDIO];
     struct ap_buffered *buffered; /* stream 103; control thread only */
     bool main_buffered;           /* "mainBuffered" enabled in the session SETUP */

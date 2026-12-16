@@ -23,12 +23,14 @@ TI_CGT=<c6000_7.4.24> IMAGE=2356132 scripts/dsp_build.sh
 TI_CGT=<c6000_7.4.24> IMAGE=2363004 scripts/dsp_build.sh
 TI_CGT=<c6000_7.4.24> IMAGE=2362340 scripts/dsp_build.sh
 TI_CGT=<c6000_7.4.24> IMAGE=2362232 scripts/dsp_build.sh
+TI_CGT=<c6000_7.4.24> IMAGE=2026684 scripts/dsp_build.sh
 ```
 
 - `BUILD`: the output directory, default `build/` here (ignored by git).
 - `IMAGE`: the car's DSP image the blob is linked for: 2356132 (output `$BUILD/dsp-c64avc/`), 2363004 (output
-  `$BUILD/dsp-2363004-c64avc/`), 2362340 (CIC 1023C's DSP 4.01, output `$BUILD/dsp-2362340-c64avc/`) or 2362232
-  (CIC 1023B's DSP 3.92, output `$BUILD/dsp-2362232-c64avc/`). Each gives `blob.bin` (what the stick carries), `blob.map`, `blob_be.bin`,
+  `$BUILD/dsp-2363004-c64avc/`), 2362340 (CIC 1023C's DSP 4.01, output `$BUILD/dsp-2362340-c64avc/`), 2362232
+  (CIC 1023B's DSP 3.92, output `$BUILD/dsp-2362232-c64avc/`) or 2026684 (CIC 0947B's DSP of Sep 4 2009, output
+  `$BUILD/dsp-2026684-c64avc/`). Each gives `blob.bin` (what the stick carries), `blob.map`, `blob_be.bin`,
   `blob_patch.json`.
 - The blob links no TI run-time library beyond the compiler's helpers: `rts_helpers.lib` is made in `$BUILD` from
   the CGT's `lib/rts6400.lib` (or give one with `RTS_HELPERS=`).

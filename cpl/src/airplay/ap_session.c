@@ -178,8 +178,18 @@ static void event_message(struct ap_session *s, const struct ap_rtsp_msg *msg)
         if (status != 200)
             LOGW(TAG, "event rx: phone answered command cseq=%s with status %s", cseq ? cseq : "-",
                  msg->path);
-        else
+        else if (msg->body_len == 0)
             LOGT(TAG, "event rx reply cseq=%s status=200", cseq ? cseq : "-");
+        if (msg->body_len > 0) {
+            struct ap_pl *pl = ap_bplist_decode(msg->body, msg->body_len);
+            if (pl) {
+                char *text = ap_pl_dump(pl);
+                LOGI(TAG, "event rx reply cseq=%s status=%d %s", cseq ? cseq : "-", status,
+                     text ? text : "?");
+                free(text);
+                ap_pl_free(pl);
+            }
+        }
         return;
     }
     const char *cseq = ap_rtsp_header(msg, "cseq");
@@ -287,6 +297,7 @@ static struct ap_audio *detach_audio(struct ap_session *s, int index)
 static void close_stream_type(struct ap_session *s, int type)
 {
     if (type == AIRPLAY_STREAM_MAIN_SCREEN && s->screen) {
+        atomic_store(&s->screen_open, false);
         ap_screen_close(s->screen);
         s->screen = NULL;
     } else if (type == AIRPLAY_STREAM_ALT_SCREEN && s->alt_screen) {
@@ -340,6 +351,11 @@ static struct ap_pl *setup_screen(struct ap_session *s, int type, const struct a
     if (!*slot) {
         LOGE(TAG, "screen stream type=%d could not listen", type);
         return NULL;
+    }
+    if (type == AIRPLAY_STREAM_MAIN_SCREEN) {
+        atomic_store(&s->screen_open, true);
+        atomic_store(&s->screen_taken, false);
+        atomic_store(&s->server->screen_setups, atomic_load(&s->server->screen_setups) + 1);
     }
     LOGI(TAG, "screen stream type=%d connectionID=%llu dataPort=%d (TCP, waiting for the phone)",
          type, (unsigned long long)id, port);
@@ -914,8 +930,10 @@ static void *control_main(void *arg)
         }
         if (n == AP_NET_TIMEOUT) {
             int idle_ms = server->cfg.screen_idle_timeout_ms;
-            if (s->record_seen && idle_ms > 0 &&
-                ap_monotonic_ns() - last_rx_ns >= (uint64_t)(idle_ms + 5000) * 1000000ull) {
+            if (atomic_load(&s->screen_taken)) {
+                last_rx_ns = ap_monotonic_ns();
+            } else if (s->record_seen && idle_ms > 0 &&
+                       ap_monotonic_ns() - last_rx_ns >= (uint64_t)(idle_ms + 5000) * 1000000ull) {
                 reason = "control idle timeout";
                 break;
             }

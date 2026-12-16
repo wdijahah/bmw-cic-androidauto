@@ -106,6 +106,9 @@ static struct {
     volatile unsigned backlog_idrs;  /* backlog key-frame requests since the process started */
     long long first_kf_ms;           /* HMI thread: last key-frame request of this configuration before its first picture */
     volatile unsigned first_kfs;     /* such requests for this configuration (0 at configure) */
+    /* cicplay_rgb_screen_wait (cicplay's worker): CarPlay's screen stream is being asked back after screen
+     * mirroring; screen_back: it came back, the HMI thread starts the first-picture time again. */
+    volatile int screen_wait, screen_back;
 } R;
 
 static long long now_us(void)
@@ -766,7 +769,7 @@ static void first_kf_ask(long long now)
     uint32_t ssn, sent = cpr_sent(&ssn);
     R.first_kf_ms = now;
     R.first_kfs++;
-    asked = video_dsp_request_key_frame();
+    asked = video_dsp_request_key_frame(KEY_FRAME_NEED);
     if (R.first_kfs == 1)
         LOGI(TAG, "rgb.dsp.first_key_frame: cfg_seq %u configured: key frame %s (ask 1; host sent %u, %s)",
              (unsigned)R.cfg_seq, asked ? "asked" : "NOT asked (no hook: no session)", (unsigned)sent,
@@ -846,8 +849,12 @@ static void configure(void)
     pthread_cond_signal(&R.cond);
     pthread_mutex_unlock(&R.lock);
     /* After enable 1: the requested IDR arrives ~100+ ms later with the block already readable. Also at P_RECONF:
-     * a new session's IDR may have arrived during the quiesce. */
-    first_kf_ask(R.t_start);
+     * a new session's IDR may have arrived during the quiesce. Not while CarPlay's screen is being asked back
+     * (screen_wait): asked at once when it is back. */
+    if (R.screen_wait)
+        R.first_kf_ms = R.t_start;
+    else
+        first_kf_ask(R.t_start);
 }
 
 /* Enable 0 and the flip thread paused; quiesced() then says when the DSP is idle. */
@@ -958,7 +965,23 @@ int cicplay_rgb_poll(void)
             fail(code);
             return CPL_RGBST_FAILED;
         }
-        if (!R.flipped_any && now - R.t_start > (long long)g_t.first_ms) {
+        /* CarPlay's screen stream came back after screen mirroring: its first picture gets the whole first_ms
+         * from now, and is asked for at once (as ask 1). */
+        if (R.screen_back) {
+            R.screen_back = 0;
+            if (!R.flipped_any) {
+                LOGI(TAG, "rgb.dsp.screen_back: CarPlay's screen is back %lld ms after cfg_seq %u: its first picture "
+                          "is waited for %u ms from now",
+                     now - R.t_start, (unsigned)R.cfg_seq, g_t.first_ms);
+                R.t_start = now;
+                R.first_kf_ms = 0;
+                R.first_kfs = 0;
+            }
+        }
+        /* While the phone is asked for CarPlay's screen stream again (screen_wait) it has no stream to send a
+         * picture on: no give-up and no key frame asks until it is back, or the asking has ended without it (then
+         * the give-up counts from the configuration, as always). */
+        if (!R.flipped_any && !R.screen_wait && now - R.t_start > (long long)g_t.first_ms) {
             volatile uint32_t *mb = cpr_mailbox();
             if (mb[CPR_D_MAGIC] != CPR_DSP_MAGIC || mb[CPR_D_SESSION] != R.session || mb[CPR_D_CFG_SEQ] != R.cfg_seq)
                 LOGE(TAG, "rgb.dsp.no_picture: the DSP never wrote its block for this configuration (magic 0x%08x, "
@@ -980,7 +1003,7 @@ int cicplay_rgb_poll(void)
          * well within 1 s, while avoiding excessive IDR traffic (~27 KB each, heavier on the SH4 and DSP than a P
          * frame; the worker sends at most one per 500 ms anyway). Up to 8 asks fit in first_ms; the
          * rgb.dsp.no_picture check above stays the end of it. */
-        if (!R.flipped_any && now - R.first_kf_ms >= (long long)g_t.first_kf_ms) {
+        if (!R.flipped_any && !R.screen_wait && now - R.first_kf_ms >= (long long)g_t.first_kf_ms) {
             first_kf_ask(now);
             return CPL_RGBST_WAIT;
         }
@@ -1012,7 +1035,7 @@ int cicplay_rgb_poll(void)
                 dsp_block_log("rgb.dsp.stalled");
                 l1_pause("DSP stall");
                 cpr_session_begin();
-                asked = video_dsp_request_key_frame();
+                asked = video_dsp_request_key_frame(KEY_FRAME_NEED);
                 LOGW(TAG, "rgb.dsp.stalled: no picture for %lld ms while the DSP dropped %u and the host sent %u "
                           "access units (last backlog %d): new session id, key frame %s",
                      now - R.last_flip_ms, (unsigned)dropped, (unsigned)rose, (int)bl_last,
@@ -1023,12 +1046,13 @@ int cicplay_rgb_poll(void)
              * flips stopped after such a sample): a fresh IDR lets it catch up (the shim may drop
              * what precedes it). Same path as cicaalive's requests: the worker sends the phone
              * forceKeyFrame (at most every 500 ms); the phone's repeated avcC leaves the ring as
-             * it is, the IDR carries this session's SEI again (no reset). */
+             * it is, the IDR carries this session's SEI again (no reset). A catch-up ask: screen
+             * mirroring has no fresh IDR to give, so there it is not served. */
             if (high_since && now - high_since > (long long)g_t.backlog_ms &&
                 now - R.backlog_idr_ms > (long long)g_t.backlog_gap_ms) {
                 int asked;
                 R.backlog_idr_ms = now;
-                asked = video_dsp_request_key_frame();
+                asked = video_dsp_request_key_frame(KEY_FRAME_CATCH_UP);
                 R.backlog_idrs++;
                 LOGW(TAG, "rgb.dsp.backlog: the DSP is %d access units behind (>= %u at every flip for %lld ms; "
                           "host sent %u, %lld ms since the last flip or same): key frame %s (%u so far)",
@@ -1099,6 +1123,23 @@ void cicplay_l1_release(const char *why)
 
 /* Right after each show list of the plugin's own. */
 void cicplay_l1_assert(const char *why) { l1_assert(why); }
+
+/* dsp_hooks.h. screen_back is set before screen_wait is cleared, so a poll in between never gives up on the old
+ * first-picture time. */
+void cicplay_rgb_screen_wait(int waiting, int back)
+{
+    if (!waiting && back)
+        R.screen_back = 1;
+    if (R.screen_wait == !!waiting)
+        return;
+    R.screen_wait = !!waiting;
+    if (waiting)
+        LOGI(TAG, "rgb.dsp.screen_wait: CarPlay's screen is being asked back after screen mirroring: no first-picture "
+                  "give-up and no key frame asks until it is");
+    else
+        LOGI(TAG, "rgb.dsp.screen_wait: ended (%s)",
+             back ? "the screen is back" : "not given back: the first-picture give-up counts from the configuration");
+}
 
 /* HmiMain's show lists on display 0 so far: the plugin's menu_hold re-shows only after one (each list without cid 28
  * disables gf 6 in layermanager). */

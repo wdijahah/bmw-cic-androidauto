@@ -92,6 +92,9 @@ const uint8_t *rgbout_host_stage(uint32_t *bytes)
 /* QOPT: PRI 3 (low), ESIZE 32-bit, 1D source and destination, both incrementing, TCINT 0 (no CIPR bit, so no
  * transfer-complete code is taken from anyone), FS 1 (QDMA: one frame). SPRU234C table 4-26. */
 #define QDMA_OPT              0x61200001u
+#define QDMA_OPT_ES16         0x08000000u  /* ESIZE = 01b (16-bit) */
+#define QDMA_OPT_ES8          0x10000000u  /* ESIZE = 10b (8-bit)  */
+#define QDMA_OPT_2DS          0x04000000u  /* 2D source (SDRAM -> packed L2) */
 #define L 10
 #define HT_PER_MS 62500u           /* htime counts per ms (inferred, shim_image.h) */
 #define CACHE_PIECE 0x20000u       /* cache_wb_range covers at most 65535 words per call (shim.c) */
@@ -151,6 +154,7 @@ static struct {
      * it (stale[newest] is empty); the picture size the frames' rows are laid out for */
     int stage_init;
     uint32_t newest, prev, stale[RGBOUT_STAGES][SW], geo_w, geo_ht;    /* prev: the frame that was the newest before */
+    int geo_rot;               /* 1: geo_w x geo_ht holds 90-deg CCW rotated portrait frames */
     /* 4-row groups in which buffer k may differ from staging frame newest; the buffer of the newest output */
     uint32_t pend[RGBOUT_BUFS][QW];
     int have_out;
@@ -826,15 +830,217 @@ static int next_run(const uint32_t *rows, uint32_t quads, uint32_t ht, uint32_t 
     return 1;
 }
 
+/* 90-degree CCW portrait rotation state (used only when picture height > display height and height > width).
+ * Transposes source columns into a cache-friendly horizontal band in L2 scratch (or rot_fb when no L2 scratch),
+ * then runs yuvpack_rows straight out of L2 into the existing staging frames (zero extra SDRAM frames). On the QDMA
+ * path, each source column strip is 2D-QDMA-fetched into L2 (raw) first so the transpose runs entirely inside L2. */
+typedef struct rot {
+    int on;
+    uint32_t src_w, src_h;     /* cropped even source dimensions */
+    uint32_t src_x0;           /* even horizontal crop offset when src_w > display height (0 otherwise) */
+    uint32_t pad_top, rot_h;   /* even vertical centering offset and active rotated height (= min(src_w, ht)) */
+    uint8_t *band_y, *band_uv; /* band_h rows x w bytes luma, (band_h / 2) rows x w bytes NV12 chroma */
+    uint8_t *raw;              /* optional L2 scratch (band_h * w bytes) for 2D QDMA source fetch */
+    uint32_t band_h;           /* band capacity in output rows (even: 2..32) */
+    uint32_t band_y0;          /* first rotated-image row cached in band (0xffffffffu = empty) */
+    uint32_t band_len;         /* number of rotated-image rows populated in band */
+} rot_t;
+static rot_t RT;
+#ifdef _TMS320C6X
+#pragma DATA_ALIGN(rot_fb, 8)
+static uint8_t rot_fb[3u * YUVPACK_MAX_W];
+#else
+static uint8_t rot_fb[3u * YUVPACK_MAX_W] __attribute__((aligned(8)));
+#endif
+
+static void rot_setup_band(uint32_t w, uint8_t *scr, uint32_t scr_bytes, uint32_t used, int use_qdma)
+{
+    static const uint32_t qheights[] = { 16u, 8u, 4u, 2u };
+    static const uint32_t heights[] = { 32u, 16u, 8u, 4u, 2u };
+    uint32_t i;
+    RT.band_y0 = 0xffffffffu;
+    RT.band_len = 0u;
+    RT.raw = NULL;
+    if (scr && scr_bytes > used) {
+        uint32_t off = (used + 7u) & ~7u;
+        if (scr_bytes > off) {
+            uint32_t avail = scr_bytes - off;
+            if (use_qdma) {
+                for (i = 0; i < sizeof(qheights) / sizeof(qheights[0]); i++) {
+                    uint32_t bh = qheights[i];
+                    uint32_t y_sz = (bh * w + 7u) & ~7u;
+                    uint32_t uv_sz = ((bh / 2u) * w + 7u) & ~7u;
+                    if (y_sz + uv_sz + y_sz <= avail) {
+                        RT.band_y = scr + off;
+                        RT.band_uv = RT.band_y + y_sz;
+                        RT.raw = RT.band_uv + uv_sz;
+                        RT.band_h = bh;
+                        return;
+                    }
+                }
+            }
+            for (i = 0; i < sizeof(heights) / sizeof(heights[0]); i++) {
+                uint32_t bh = heights[i];
+                uint32_t y_sz = (bh * w + 7u) & ~7u;
+                uint32_t uv_sz = ((bh / 2u) * w + 7u) & ~7u;
+                if (y_sz + uv_sz <= avail) {
+                    RT.band_y = scr + off;
+                    RT.band_uv = RT.band_y + y_sz;
+                    RT.band_h = bh;
+                    return;
+                }
+            }
+        }
+    }
+    RT.band_y = rot_fb;
+    RT.band_uv = rot_fb + 2u * w;
+    RT.band_h = 2u;
+}
+
+static int rot_need_band(uint32_t oy)
+{
+    uint32_t ry;
+    if (oy < RT.pad_top || oy >= RT.pad_top + RT.rot_h)
+        return 0;
+    ry = oy - RT.pad_top;
+    return RT.band_y0 == 0xffffffffu || ry < RT.band_y0 || ry >= RT.band_y0 + RT.band_len;
+}
+
+static void rot_transpose_luma(const uint8_t *raw, uint32_t src_strd, uint8_t *dst_y, uint32_t w, uint32_t bh)
+{
+    uint32_t sy, k;
+    int aligned4 = !(((uintptr_t)dst_y | w) & 3u);
+    for (sy = 0; sy + 4u <= w; sy += 4u) {
+        const uint8_t *r0 = raw + sy * src_strd;
+        const uint8_t *r1 = r0 + src_strd;
+        const uint8_t *r2 = r1 + src_strd;
+        const uint8_t *r3 = r2 + src_strd;
+        for (k = 0; k < bh; k++) {
+            uint32_t j = bh - 1u - k;
+            uint8_t *d = dst_y + k * w + sy;
+            if (aligned4) {
+                uint32_t pack = (uint32_t)r0[j] | ((uint32_t)r1[j] << 8) | ((uint32_t)r2[j] << 16) |
+                                ((uint32_t)r3[j] << 24);
+#ifdef _TMS320C6X
+                _amem4(d) = pack;
+#else
+                memcpy(d, &pack, 4u);
+#endif
+            } else {
+                d[0] = r0[j];
+                d[1] = r1[j];
+                d[2] = r2[j];
+                d[3] = r3[j];
+            }
+        }
+    }
+    for (; sy < w; sy++) {
+        const uint8_t *src = raw + sy * src_strd;
+        uint8_t *dst = dst_y + sy;
+        for (k = 0; k < bh; k++)
+            dst[k * w] = src[bh - 1u - k];
+    }
+}
+
+static void rot_transpose_uv(const uint8_t *raw, uint32_t src_strd, uint8_t *dst_uv, uint32_t w, uint32_t bh)
+{
+    uint32_t cy, k, cbh = bh / 2u, cw = w / 2u;
+    int aligned4 = !(((uintptr_t)dst_uv | w) & 3u);
+    for (cy = 0; cy + 2u <= cw; cy += 2u) {
+        const uint8_t *r0 = raw + cy * src_strd;
+        const uint8_t *r1 = r0 + src_strd;
+        for (k = 0; k < cbh; k++) {
+            uint32_t s = 2u * (cbh - 1u - k);
+            uint8_t *d = dst_uv + k * w + 2u * cy;
+            if (aligned4) {
+                uint32_t pack = (uint32_t)r0[s] | ((uint32_t)r0[s + 1u] << 8) | ((uint32_t)r1[s] << 16) |
+                                ((uint32_t)r1[s + 1u] << 24);
+#ifdef _TMS320C6X
+                _amem4(d) = pack;
+#else
+                memcpy(d, &pack, 4u);
+#endif
+            } else {
+                d[0] = r0[s];
+                d[1] = r0[s + 1u];
+                d[2] = r1[s];
+                d[3] = r1[s + 1u];
+            }
+        }
+    }
+    for (; cy < cw; cy++) {
+        const uint8_t *src = raw + cy * src_strd;
+        uint8_t *dst = dst_uv + 2u * cy;
+        for (k = 0; k < cbh; k++) {
+            uint32_t s = 2u * (cbh - 1u - k);
+            dst[k * w] = src[s];
+            dst[k * w + 1u] = src[s + 1u];
+        }
+    }
+}
+
+/* Transpose one horizontal band of the 90-deg CCW rotated image (source columns -> L2 rows, CPU-read fallback).
+ * 90-deg CCW: rotated (dx, dy) reads source (sx = src_x0 + rot_h - 1 - dy, sy = dx).
+ * Each 2x2 rotated block maps to an exact 2x2 NV12 chroma block: (cx = (src_x0 + rot_h)/2 - 1 - dy/2, cy = dx/2). */
+static void rot_fill_band(const avcd_out_t *o, uint32_t w, uint32_t ry0)
+{
+    uint32_t by0 = (ry0 / RT.band_h) * RT.band_h;
+    uint32_t bh = RT.rot_h - by0;
+    uint32_t sx_lo;
+    if (bh > RT.band_h)
+        bh = RT.band_h;
+    sx_lo = RT.src_x0 + RT.rot_h - by0 - bh;
+    rot_transpose_luma(o->src_y + sx_lo, o->src_y_strd, RT.band_y, w, bh);
+    rot_transpose_uv(o->src_uv + sx_lo, o->src_uv_strd, RT.band_uv, w, bh);
+    RT.band_y0 = by0;
+    RT.band_len = bh;
+}
+
+static void rot_fill_black(uint8_t *dst, uint32_t rb, uint32_t x0, uint32_t wc, const conv_t *c)
+{
+    uint32_t y_blk = (c->ycc & RGBOUT_YCC_OUT_FULL) ? 0u : 16u;
+    uint8_t b0 = (uint8_t)((c->layout & 1u) ? y_blk : 128u);
+    uint8_t b1 = (uint8_t)((c->layout & 1u) ? 128u : y_blk);
+    uint32_t r, i;
+    for (r = 0; r < 2u; r++) {
+        uint8_t *p = dst + r * rb + x0 * RGBOUT_BPP;
+        for (i = 0; i < wc; i++) {
+            p[2u * i] = b0;
+            p[2u * i + 1u] = b1;
+        }
+    }
+}
+
 /* columns x0..x0+wc-1 of rows y..y+n-1 of a picture w wide into dst (rows of w * RGBOUT_BPP bytes, 8-byte
  * aligned; x0 a multiple of 4, so the columns' bytes are too) */
 static void conv_cols(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t x0, uint32_t wc, uint32_t y,
                       uint32_t n, uint8_t *dst)
 {
-    const uint8_t *sy = o->src_y + y * o->src_y_strd + x0, *suv = o->src_uv + (y / 2u) * o->src_uv_strd + x0;
-    if (wc)
-        yuvpack_rows(sy, suv, o->src_y_strd, o->src_uv_strd, wc, n, dst + x0 * RGBOUT_BPP, w * RGBOUT_BPP, c->x,
-                     c->layout);
+    const uint8_t *sy, *suv;
+    if (!wc)
+        return;
+    if (RT.on) {
+        uint32_t rb = w * RGBOUT_BPP, ry_end = RT.pad_top + RT.rot_h, dy;
+        for (dy = 0; dy < n; dy += 2u) {
+            uint32_t oy = y + dy;
+            uint8_t *d = dst + dy * rb;
+            if (oy < RT.pad_top || oy >= ry_end) {
+                rot_fill_black(d, rb, x0, wc, c);
+            } else {
+                uint32_t ry = oy - RT.pad_top, off;
+                if (RT.band_y0 == 0xffffffffu || ry < RT.band_y0 || ry >= RT.band_y0 + RT.band_len)
+                    rot_fill_band(o, w, ry);
+                off = ry - RT.band_y0;
+                yuvpack_rows(RT.band_y + off * w + x0, RT.band_uv + (off / 2u) * w + x0, w, w, wc, 2u,
+                             d + x0 * RGBOUT_BPP, rb, c->x, c->layout | YUVPACK_SRC_L2);
+            }
+        }
+        return;
+    }
+    sy = o->src_y + y * o->src_y_strd + x0;
+    suv = o->src_uv + (y / 2u) * o->src_uv_strd + x0;
+    yuvpack_rows(sy, suv, o->src_y_strd, o->src_uv_strd, wc, n, dst + x0 * RGBOUT_BPP, w * RGBOUT_BPP, c->x,
+                 c->layout);
 }
 
 /* rows y..y+n-1 of the picture into dst (rows of w * RGBOUT_BPP bytes, 8-byte aligned) */
@@ -1011,6 +1217,84 @@ static int q_wait(uint8_t *io, uint32_t seq)
     return 0;
 }
 
+/* 2D QDMA read from SDRAM (stride src_strd) into packed L2 (row_bytes per row, n_rows rows) + completion marker.
+ * Caller must ensure no other QDMA transfer of ours is in flight (L2ALLOC3 = 2). */
+static uint32_t q_read_2d(uint8_t *io, const uint8_t *src, uint32_t src_strd, uint8_t *dst, uint32_t row_bytes,
+                          uint32_t n_rows)
+{
+#ifdef _TMS320C6X
+    uint32_t s = (uint32_t)(uintptr_t)src;
+    uint32_t d = (uint32_t)(uintptr_t)dst;
+    uint32_t gap = src_strd - row_bytes;
+    uint32_t align = (s | d | row_bytes | gap) & 3u;
+    uint32_t es_opt = 0u, elecnt = row_bytes >> 2;
+    uint32_t opt = QDMA_OPT, cnt, idx = 0u;
+    uint32_t key;
+    if (align != 0u) {
+        if ((align & 1u) == 0u) {
+            es_opt = QDMA_OPT_ES16;
+            elecnt = row_bytes >> 1;
+        } else {
+            es_opt = QDMA_OPT_ES8;
+            elecnt = row_bytes;
+        }
+    }
+    if (n_rows > 1u && gap != 0u) {
+        opt |= QDMA_OPT_2DS | es_opt;
+        cnt = ((n_rows - 1u) << 16) | elecnt;
+        idx = gap << 16;
+    } else {
+        opt |= es_opt;
+        cnt = (n_rows * row_bytes) >> (es_opt == 0u ? 2u : (es_opt == QDMA_OPT_ES16 ? 1u : 0u));
+    }
+    key = HWI_OFF();
+    WR(QDMA_QSRC, s);
+    WR(QDMA_QCNT, cnt);
+    WR(QDMA_QDST, d);
+    WR(QDMA_QIDX, idx);
+    WR(QDMA_QSOPT, opt);
+    HWI_RESTORE(key);
+    if (++R.qseq == 0u)
+        R.qseq = 1u;
+    *(volatile uint32_t *)(io + IO_QSRC) = R.qseq;
+    qdma(io + IO_QSRC, io + IO_QDST, 4u);
+    return R.qseq;
+#else
+    uint32_t r;
+    for (r = 0; r < n_rows; r++)
+        memcpy(dst + r * row_bytes, src + r * src_strd, row_bytes);
+    if (++R.qseq == 0u)
+        R.qseq = 1u;
+    *(volatile uint32_t *)(io + IO_QDST) = R.qseq;
+    return R.qseq;
+#endif
+}
+
+/* 2D QDMA fetch + L2 transpose of one horizontal rotated band. Returns 0 on success, -1 on QDMA timeout.
+ * On return (0 or -1), *seq_out holds the latest submitted marker seq (already landed when 0). */
+static int rot_fill_band_qdma(const avcd_out_t *o, uint32_t w, uint32_t ry0, uint8_t *io, uint32_t *seq_out)
+{
+    uint32_t by0 = (ry0 / RT.band_h) * RT.band_h;
+    uint32_t bh = RT.rot_h - by0;
+    uint32_t sx_lo, mseq;
+    if (bh > RT.band_h)
+        bh = RT.band_h;
+    sx_lo = RT.src_x0 + RT.rot_h - by0 - bh;
+    mseq = q_read_2d(io, o->src_y + sx_lo, o->src_y_strd, RT.raw, bh, w);
+    *seq_out = mseq;
+    if (q_wait(io, mseq))
+        return -1;
+    rot_transpose_luma(RT.raw, bh, RT.band_y, w, bh);
+    mseq = q_read_2d(io, o->src_uv + sx_lo, o->src_uv_strd, RT.raw, bh, w / 2u);
+    *seq_out = mseq;
+    if (q_wait(io, mseq))
+        return -1;
+    rot_transpose_uv(RT.raw, bh, RT.band_uv, w, bh);
+    RT.band_y0 = by0;
+    RT.band_len = bh;
+    return 0;
+}
+
 /* the strip in SDRAM equals its L2 copy? (the cached copy dropped first, so the reads come from SDRAM) */
 static int q_check(const void *l2, uint8_t *stage, uint32_t bytes)
 {
@@ -1058,9 +1342,21 @@ static int refresh_qdma(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32
     seq = q_strip(io, ref + y0 * rb, ob[0], r * rb);
     for (y = y0, k = 0; y < y1; y += r, k++) {
         uint8_t *b = cb[k & 1u], *ol = ob[k & 1u];
+        int waited = 0;
         r = y1 - y < RGBOUT_QDMA_ROWS ? y1 - y : RGBOUT_QDMA_ROWS;
+        if (RT.on && RT.raw && rot_need_band(y)) {
+            if (q_wait(io, seq)) {
+                bad = 1;
+                break;
+            }
+            waited = 1;
+            if (rot_fill_band_qdma(o, w, y - RT.pad_top, io, &seq)) {
+                bad = 1;
+                break;
+            }
+        }
         conv_cols(o, c, w, 0, wl, y, r, b);         /* cb[k & 1]: its last reader, the write of strip k - 2, landed */
-        if (q_wait(io, seq)) {                      /* the read of strip k, and the write of strip k - 1 if any */
+        if (!waited && q_wait(io, seq)) {           /* the read of strip k, and the write of strip k - 1 if any */
             bad = 1;
             break;
         }
@@ -1150,12 +1446,22 @@ static int refresh(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t ht
     if (y1 <= y0)
         return 0;
     if (!scr || ((uintptr_t)scr & 7u) || SCR_NEED(rb) > scr_bytes) {
+        if (RT.on)
+            rot_setup_band(w, scr, scr_bytes, 0u, 0);
         conv_all(o, c, w, ht, q0, q1, dst, sc);
     } else if (R.qdma_off || (R.hflags & RGBOUT_HF_NO_QDMA)) {
+        if (RT.on)
+            rot_setup_band(w, scr, scr_bytes, RGBOUT_QDMA_ROWS * rb, 0);
         refresh_cpu(o, c, w, ht, q0, q1, scr, ref, dst, wr, sc);
-    } else if (refresh_qdma(o, c, w, ht, q0, q1, io, scr, ref, dst, wr, sc)) {
-        conv_all(o, c, w, ht, q0, q1, dst, sc);
-        e = -1;
+    } else {
+        if (RT.on)
+            rot_setup_band(w, scr, scr_bytes, SCR_NEED(rb), 1);
+        if (refresh_qdma(o, c, w, ht, q0, q1, io, scr, ref, dst, wr, sc)) {
+            if (RT.on)
+                rot_setup_band(w, scr, scr_bytes, 0u, 0);
+            conv_all(o, c, w, ht, q0, q1, dst, sc);
+            e = -1;
+        }
     }
     for (q = q0; q < q1; q++)
         if (strip_set(sc, 2u * q) || strip_set(sc, 2u * q + 1u))
@@ -1435,8 +1741,9 @@ void rgbout_rows(const rgbout_rows_t *a)
         sb = RGBOUT_QDMA_ROWS * rb;
         /* only into frames set up for this size by a get-picture of this session and cfg, with QDMA, with L2 for two
          * strips and one read; not beside early rows or a conversion left open */
-        if (!a->y_start && R.pcim_state > 0 && R.cfg_valid && R.fmt_buf && !R.qdma_off && RW.w && RW.ht &&
-            !(RW.w & 7u) && a->width >= RW.w && !(R.hflags & (RGBOUT_HF_NO_ROWS | RGBOUT_HF_NO_QDMA)) && !V.open &&
+        if (!a->y_start && R.pcim_state > 0 && R.cfg_valid && R.fmt_buf && !R.qdma_off && !R.geo_rot && RW.w &&
+            RW.ht && !(RW.w & 7u) && a->width >= RW.w && !(R.hflags & (RGBOUT_HF_NO_ROWS | RGBOUT_HF_NO_QDMA)) &&
+            !V.open &&
 #if RGBOUT_EARLY
             !E.started && !E.job &&
 #endif
@@ -1628,6 +1935,8 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
     R.hflags = h[H_FLAGS];
     if (R.hflags & (RGBOUT_HF_NO_EARLY | RGBOUT_HF_NO_QDMA))
         return;
+    if (R.geo_rot || (a->ht > h[H_H] && a->ht > a->wd))
+        return;
     w = (a->wd < h[H_W] ? a->wd : h[H_W]) & ~1u;
     ht = (a->ht < h[H_H] ? a->ht : h[H_H]) & ~1u;
     if (w > YUVPACK_MAX_W)
@@ -1681,6 +1990,7 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
     o.src_uv = E.src_uv;
     o.src_y_strd = E.y_strd;
     o.src_uv_strd = E.uv_strd;
+    RT.on = 0;
     stage_begin();
     e = stage_refresh(&o, &E.cv, w, ht, E.next_q, lim, io, scr, scr_bytes);
     if (e) {
@@ -2003,7 +2313,7 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     const uint32_t *h;
     uint32_t w, ht, stride, row_bytes, bus, k, t0, t_conv, i, q0, quads;
     int32_t backlog;
-    int e, r, chg, new_cfg = 0, rows = 0;
+    int e, r, chg, new_cfg = 0, rows = 0, rot = 0;
     conv_t cv;
 
     if (!R.have)
@@ -2108,19 +2418,45 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
         window_log();
         return 1;
     }
-    w = (o->y_wd < h[H_W] ? o->y_wd : h[H_W]) & ~1u;
-    ht = (o->y_ht < h[H_H] ? o->y_ht : h[H_H]) & ~1u;
-    if (w > YUVPACK_MAX_W)
-        w = YUVPACK_MAX_W;
+    rot = o->y_ht > h[H_H] && o->y_ht > o->y_wd;
+    if (rot) {
+        uint32_t src_w = o->y_wd & ~1u;
+        uint32_t src_h = o->y_ht & ~1u;
+        w = (src_h < h[H_W] ? src_h : h[H_W]) & ~1u;
+        ht = h[H_H] & ~1u;
+        if (w > YUVPACK_MAX_W)
+            w = YUVPACK_MAX_W;
+        RT.on = 1;
+        RT.src_w = src_w;
+        RT.src_h = src_h;
+        if (src_w <= ht) {
+            RT.rot_h = src_w;
+            RT.pad_top = ((ht - src_w) / 2u) & ~1u;
+            RT.src_x0 = 0u;
+        } else {
+            RT.rot_h = ht;
+            RT.pad_top = 0u;
+            RT.src_x0 = ((src_w - ht) / 2u) & ~1u;
+        }
+        RT.band_y0 = 0xffffffffu;
+        RT.band_len = 0u;
+    } else {
+        RT.on = 0;
+        w = (o->y_wd < h[H_W] ? o->y_wd : h[H_W]) & ~1u;
+        ht = (o->y_ht < h[H_H] ? o->y_ht : h[H_H]) & ~1u;
+        if (w > YUVPACK_MAX_W)
+            w = YUVPACK_MAX_W;
+    }
     stride = h[H_STRIDE];
     row_bytes = w * RGBOUT_BPP;
     k = R.next_buf;                     /* (for the early rows' check below; the job's buffer: start_job) */
     bus = buf_bus(h, k);
     (void)bus;
     if (!w || !ht || ht > RGBOUT_MAX_ROWS || row_bytes * ht > RGBOUT_STAGE_FRAME || (stride & 3u) ||
-        stride < row_bytes || bufs_bad(h, stride)) {
+        stride < row_bytes || bufs_bad(h, stride) || (rot && !RT.rot_h)) {
         if (!R.warned_geo++)
             LOG((L, "rgb: geometry %dx%d stride %d (picture %dx%d) refused", h[H_W], h[H_H], stride, o->y_wd, o->y_ht));
+        RT.on = 0;
         wait_drop(1);
         refuse(RGBOUT_E_GEOMETRY);
         window_log();
@@ -2128,26 +2464,31 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     }
 
 #if RGBOUT_EARLY
-    if (E.started && (w != E.w || ht != E.ht || stride != E.stride || k != E.k || bus != E.bus ||
+    if (E.started && (rot || w != E.w || ht != E.ht || stride != E.stride || k != E.k || bus != E.bus ||
                       R.cfg_seq != E.cfg || cv.fmt != E.cv.fmt) && early_drop() > 0)
         write_state0();
 #endif
-    if (RW.live && (w != RW.w || ht != RW.ht || R.cfg_seq != RW.cfg || cv.fmt != RW.cv.fmt || cv.x != RW.cv.x ||
-                    cv.layout != RW.cv.layout || cv.fmt != R.fmt_buf || w != R.geo_w || ht != R.geo_ht))
-        rows_drop();                    /* converted for another size, format or cfg */
+    if (RW.live && (rot || w != RW.w || ht != RW.ht || R.cfg_seq != RW.cfg || cv.fmt != RW.cv.fmt || cv.x != RW.cv.x ||
+                    cv.layout != RW.cv.layout || cv.fmt != R.fmt_buf || w != R.geo_w || ht != R.geo_ht ||
+                    rot != R.geo_rot))
+        rows_drop();                    /* converted for another size, format, rotation or cfg */
     rows = RW.live && V.open;
     if (cv.fmt != R.fmt_buf) {
         /* another format: every row of every buffer is written in it before anything is called "same" */
         all_dirty();
         R.fmt_buf = cv.fmt;
     }
-    if (w != R.geo_w || ht != R.geo_ht) {
-        /* another picture size: the staging frames' rows lie elsewhere, so nothing in the other frames or in the
-         * buffers counts as known (the newest frame is compared byte for byte as it is), and a picture that waits
-         * is given up. A job that runs keeps its frame: the conversion below goes into another one. */
+    if (w != R.geo_w || ht != R.geo_ht || rot != R.geo_rot) {
+        /* another picture size or orientation: the staging frames' rows lie elsewhere, so nothing in the other frames
+         * or in the buffers counts as known (the newest frame is compared byte for byte as it is), and a picture that
+         * waits is given up. A job that runs keeps its frame: the conversion below goes into another one. */
+        if (rot != R.geo_rot && rot)
+            LOG((L, "rgb: portrait %dx%d -> rot90 %dx%d (active %dx%d, pad_top %d)", o->y_wd, o->y_ht, w, ht, w,
+                 RT.rot_h, RT.pad_top));
         stage_abandon();
         R.geo_w = w;
         R.geo_ht = ht;
+        R.geo_rot = rot;
         for (i = 0; i < RGBOUT_STAGES; i++)
             if (i != R.newest)
                 memset(R.stale[i], 0xff, sizeof(R.stale[0]));
@@ -2235,6 +2576,7 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     }
     stage_begin();
     stage_refresh(o, &cv, w, ht, q0, quads, io, scr, scr_bytes);
+    RT.on = 0;
     chg = stage_commit();
     t_conv = ht_since(t0);
     if (rows)
@@ -2272,7 +2614,7 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
         W.w = w;
         W.ht = ht;
         W.stride = stride;
-        W.ycc = cv.ycc;
+        W.ycc = cv.ycc | RGBOUT_YCC_W(w);   /* the width goes with the picture: the host sets L1's window at its flip */
         WAIT_EV(1);
     }
 

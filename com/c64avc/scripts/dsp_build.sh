@@ -14,8 +14,9 @@ BUILD=${BUILD:-$ROOT/build}
 # reaches 0x819f3960; +0x4000 keeps the cache set indices). 2362340 = CIC 1023C's DSP 4.01 (untested on hardware), output
 # $BUILD/dsp-2362340-c64avc, at the 2363004 address (its image reaches 0x819f38e0). 2362232 = CIC 1023B's DSP 3.92
 # (untested on hardware), output $BUILD/dsp-2362232-c64avc, at the 2363004 address (its image reaches 0x819f3960, as
-# 2363004 does). The
-# values are in shim_image*.h and blob_patch.py.
+# 2363004 does). 2026684 = CIC 0947B's DSP of Sep 4 2009 (untested on hardware), output $BUILD/dsp-2026684-c64avc, at
+# the 2363004 address (its own data ends at 0x819c7f18 and nothing in it refers higher, up to its main code at
+# 0x81ec0000). The values are in shim_image*.h and blob_patch.py.
 # STOCK_IMAGE_<IMAGE> (e.g. STOCK_IMAGE_2363004), or STOCK_IMAGE: that image's stock dvd_dm642.bin, if at hand:
 # blob_patch.py checks its facts against it. A path given that is not a file stops the build.
 IMAGE=${IMAGE:-2356132}
@@ -24,6 +25,7 @@ case "$IMAGE" in
 2363004) O=$BUILD/dsp-2363004-c64avc; ORG=0x819f70e0; ORGLEN=0x00108f20; IMGP=-DIMG_2363004 ;;
 2362340) O=$BUILD/dsp-2362340-c64avc; ORG=0x819f70e0; ORGLEN=0x00108f20; IMGP=-DIMG_2362340 ;;
 2362232) O=$BUILD/dsp-2362232-c64avc; ORG=0x819f70e0; ORGLEN=0x00108f20; IMGP=-DIMG_2362232 ;;
+2026684) O=$BUILD/dsp-2026684-c64avc; ORG=0x819f70e0; ORGLEN=0x00108f20; IMGP=-DIMG_2026684 ;;
 *) echo "dsp_build: unknown IMAGE $IMAGE" >&2; exit 1 ;;
 esac
 T=${TI_CGT:?dsp_build: set TI_CGT to the TI C6000 code generation tools 7.4.24}

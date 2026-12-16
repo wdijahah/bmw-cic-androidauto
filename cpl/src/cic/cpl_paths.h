@@ -11,7 +11,7 @@
  * CPPlugin), sent to the phone as the accessory's firmware version, written to
  * the stick's VERSION by cpl/tools/build.py (the installer's first line). Set
  * it for every stick. */
-#define CPL_VERSION "2026.12.14"
+#define CPL_VERSION "2026.12.15"
 #define CPL_DIR                                                                \
   "/mnt/hbdebug/cpl" /* HDD: binaries + MFi identity (installer) */
 #define CPL_LOGS_ON CPL_DIR "/logs.on" /* exists = logging enabled */
@@ -196,8 +196,13 @@
   3 /* the media connection 0x80 requested again after voice, at most */
 #define CPL_MEDIA_RETRY_MS 2000
 #define CPL_PROMPT_HOLD_MS                                                     \
-  1000 /* 0x58 (prompts on FABNavi) kept this long after                       \
-          cicplay_prompt_wanted() went 0 */
+  300 /* 0x58 (prompts on FABNavi) kept this long after                        \
+         cicplay_prompt_wanted() went 0. The car holds the music down to its   \
+         navigation volume for as long as 0x58 is up, so every ms here is      \
+         heard as quiet music after the voice. cicplay_prompt_wanted() already \
+         stays 1 until FABNavi has played out and for 500 ms after the last    \
+         sound of an open stream; this only bridges a phone's next stream that \
+         starts right after (0.3 s apart on B1009-500-1019C) */
 #define CPL_PROMPT_TRIES                                                       \
   3 /* 0x58 refused this many times for one prompt: given up (it expires       \
        unheard) */
@@ -268,6 +273,10 @@
 #define CPL_TXSYNC_ON CPL_DIR "/txsync.on"
 #define CPL_TXBATCH_ON CPL_DIR "/txbatch.on"
 
+/* Test switch: with mirror.on a wireless session also runs an AirPlay screen mirroring receiver ("<name> Mirror")
+ * beside CarPlay (airplay/ap_mirror.h). Its picture goes over CarPlay's while it streams. Read at Connect. */
+#define CPL_MIRROR_ON CPL_DIR "/mirror.on"
+
 /* Native 1280x480 route, the only CarPlay video route: the phone is offered
  * 1280x480 (one 1280x480 view area, CPL_WIDE_MM_W x CPL_WIDE_MM_H or
  * physmm.txt), and the DSP writes YCbCr 4:2:2 into surfaces of our own on
@@ -321,6 +330,9 @@
  * LHD, 1 RHD; missing or anything else = 0. Set from the stick
  * (CPLSET/drive.txt), read by libcicplay at each Connect. */
 #define CPL_DRIVE_TXT CPL_DIR "/drive.txt"
+/* Configurable button-hook mappings (key=action per line, cpl_buttons.h). Set
+ * from the stick (CPLSET/buttons.txt), read by cpl_hmi at each Connect. */
+#define CPL_BUTTONS_TXT CPL_DIR "/buttons.txt"
 #define CICPLAY_IN_BUTTON 3 /* a = enum airplay_button, b = 1 down / 0 up */
 #define CICPLAY_IN_BYEBYE 7 /* Disconnect button: end the CarPlay session */
 #define CICPLAY_IN_LOCATION                                                    \
@@ -331,6 +343,7 @@
 #define CPL_UI_NOW_PLAYING                                                     \
   1 /* requestUI url="nowplaying:" (CarPlay Now Playing media) */
 #define CPL_UI_PHONE 2 /* requestUI url="mobilephone:" (CarPlay Phone) */
+#define CPL_UI_MUSIC 3 /* requestUI url="music:" (CarPlay Music) */
 
 /* CarPlay phone-call state returned by cicplay_call_state() (optional export).
  */

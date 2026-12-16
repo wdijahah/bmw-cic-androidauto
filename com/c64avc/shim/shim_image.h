@@ -11,6 +11,8 @@
 #include "shim_image_2362340.h"     /* CIC 1023C's DSP 4.01: dsp_build.sh IMAGE=2362340 */
 #elif defined(IMG_2362232)
 #include "shim_image_2362232.h"     /* CIC 1023B's DSP 3.92: dsp_build.sh IMAGE=2362232 */
+#elif defined(IMG_2026684)
+#include "shim_image_2026684.h"     /* CIC 0947B's DSP of Sep 4 2009: dsp_build.sh IMAGE=2026684 */
 #else
 /* vdd -> CAL table cal_viddec_fxns: filled from .cinit record 0x8197a6a8 (file 0x134ea4, size 0x34,
  * data from file 0x134eac). The image patch writes our 12 function words over file 0x134eb0..0x134edc;

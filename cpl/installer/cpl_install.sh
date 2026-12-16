@@ -15,9 +15,9 @@
 #         One-shot ones (CPL_ONCE: aecrec.on) are renamed <name>.used on the stick once installed.
 # The AirPlay/lockdown state in /mnt/hbdebug/cpl/state is never touched.
 
-# Switch files the stick sets. logs.on, name.txt and drive.txt are only ever set from the stick, never removed
-# (drive.txt: 0 LHD, 1 RHD; without one on the stick the car keeps the one it has).
-CPL_SET_ONLY="logs.on name.txt drive.txt"
+# Switch files the stick sets. logs.on, name.txt, drive.txt and buttons.txt are only ever set from the stick, never
+# removed (drive.txt: 0 LHD, 1 RHD; buttons.txt: button remappings; without one on the stick the car keeps what it has).
+CPL_SET_ONLY="logs.on name.txt drive.txt buttons.txt"
 # aecrec.all: every call recorded (both voices) while the stick carries it; put on a stick by hand, never by the build.
 CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ackevery.txt txsync.on txbatch.on dspflags.txt early.on dump.on procs.on nosvs.on aecrec.all"
 [ -f "$USB/CPLSET/switches.list" ] && CPL_SWITCHES="$CPL_SWITCHES $(cat "$USB/CPLSET/switches.list")"
@@ -67,7 +67,7 @@ cpl_switches() {
 # changed blob gives a new image (and the one reboot). The stick decides: CPL/h264blob*.bin checked, then
 # installed; not on the stick (or bad) -> the CIC's copy is removed. One blob per DSP image: 2363004 (C1A)
 # is linked elsewhere and is a file of its own (h264blob.bin is for 2356132-20100420, C13), as are 2362340 (CIC
-# 1023C's DSP 4.01) and 2362232 (CIC 1023B's DSP 3.92). A blob dspload refuses
+# 1023C's DSP 4.01), 2362232 (CIC 1023B's DSP 3.92) and 2026684 (CIC 0947B's DSP of Sep 4 2009). A blob dspload refuses
 # for this image (rc 6) is removed and the image built without it (no CarPlay picture).
 # The image is always rebuilt from the car's own copy and installed only if different.
 cpl_dsp() {
@@ -78,6 +78,7 @@ cpl_dsp() {
     "$V" image 2363004 && SB="$CPAY/h264blob_2363004.bin"
     "$V" image 2362340 && SB="$CPAY/h264blob_2362340.bin"
     "$V" image 2362232 && SB="$CPAY/h264blob_2362232.bin"
+    "$V" image 2026684 && SB="$CPAY/h264blob_2026684.bin"
     echo "DSP_BLOB_FILE $SB"
     if [ -f "$SB" ]; then
         if "$V" blob "$SB"; then

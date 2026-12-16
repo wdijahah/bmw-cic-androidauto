@@ -353,14 +353,27 @@ static const char *codec_name(enum airplay_audio_codec codec)
     return codec == AIRPLAY_AUDIO_AAC_LC ? "AAC_LC" : codec == AIRPLAY_AUDIO_OPUS ? "OPUS" : "LPCM";
 }
 
-/* The uplink exists only for main audio carrying a call or Siri, and only if
- * the phone gave us a port to send to. */
+static bool audio_type_allows_mic(const char *audio_type)
+{
+    return strcmp(audio_type, "telephony") == 0 ||
+           strcmp(audio_type, "speechrecognition") == 0 ||
+           strcmp(audio_type, "default") == 0 ||
+           strcmp(audio_type, "compatibility") == 0;
+}
+
+/* The uplink exists for main audio types advertised with audioInputFormats
+ * (telephony, speechRecognition, default, compatibility), when the phone gave
+ * us a port to send to and did not set input=false. */
 static void setup_mic(struct ap_audio *a, const struct ap_pl *request)
 {
     struct ap_session *s = a->session;
+    const struct ap_pl *inp;
     uint64_t port = 0;
     if (!s->server->cfg.microphone || a->type != AIRPLAY_STREAM_MAIN_AUDIO ||
-        (strcmp(a->audio_type, "telephony") != 0 && strcmp(a->audio_type, "speechrecognition") != 0))
+        !audio_type_allows_mic(a->audio_type))
+        return;
+    inp = ap_pl_get(request, "input");
+    if (inp && inp->type == AP_PL_BOOL && !inp->b)
         return;
     if (!ap_pl_get_uint(request, "dataPort", &port) || port < 1 || port > 65535)
         return;

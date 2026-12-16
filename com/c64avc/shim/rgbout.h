@@ -53,6 +53,9 @@
 #define RGBOUT_YCC_IN_FULL   0x10000u    /* the stream's range as taken: full (rgbout.c conv_setup) */
 #define RGBOUT_YCC_REMATRIX  0x20000u    /* BT.709 -> BT.601 */
 #define RGBOUT_YCC_COMPRESS  0x40000u    /* full -> limited range */
+#define RGBOUT_YCC_W_SHIFT   19          /* bits 19..30: the picture's width as written (the host's L1 window) */
+#define RGBOUT_YCC_W_MASK    (0xfffu << RGBOUT_YCC_W_SHIFT)
+#define RGBOUT_YCC_W(w)      (((uint32_t)(w) << RGBOUT_YCC_W_SHIFT) & RGBOUT_YCC_W_MASK)
 
 /* DSP block last_err */
 /* RGBOUT_E_HOSTBLOCK: matching magic and session, but version != RGBOUT_VERSION: nothing is output */

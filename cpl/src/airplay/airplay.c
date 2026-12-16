@@ -5,6 +5,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ap_internal.h"
 
@@ -176,6 +177,7 @@ struct airplay_server *airplay_start(const struct airplay_config *config,
     atomic_store(&server->night_mode, -1);
     pthread_mutex_init(&server->lock, NULL);
     pthread_mutex_init(&server->pair_lock, NULL);
+    pthread_mutex_init(&server->back_lock, NULL);
     if (!config->mfi)
         LOGW(TAG, "no MFi identity configured: /auth-setup will fail and a phone will not proceed");
 
@@ -197,6 +199,7 @@ struct airplay_server *airplay_start(const struct airplay_config *config,
 fail:
     pthread_mutex_destroy(&server->lock);
     pthread_mutex_destroy(&server->pair_lock);
+    pthread_mutex_destroy(&server->back_lock);
     free_config(&server->cfg);
     free(server);
     return NULL;
@@ -207,6 +210,7 @@ void airplay_stop(struct airplay_server *server)
     if (!server)
         return;
     atomic_store(&server->stopping, true);
+    airplay_screen_back_cancel(server); /* uses the sessions: before they go */
     pthread_join(server->accept_thread, NULL);
     ap_net_close(server->listen_fd);
     /* The accept thread is gone, so the table no longer changes under us. */
@@ -223,6 +227,7 @@ void airplay_stop(struct airplay_server *server)
     LOGI(TAG, "AirPlay receiver stopped");
     pthread_mutex_destroy(&server->lock);
     pthread_mutex_destroy(&server->pair_lock);
+    pthread_mutex_destroy(&server->back_lock);
     free_config(&server->cfg);
     free(server);
 }
@@ -483,6 +488,210 @@ int airplay_set_night_mode(struct airplay_server *server, bool night)
     int rc = send_command(server, command);
     pthread_mutex_unlock(&server->lock);
     return rc;
+}
+
+/* changeModes values (Apple's AirPlayCommon.h, CarPlay spec tables 23-53..23-55). */
+#define TRANSFER_TAKE 1
+#define TRANSFER_UNTAKE 2
+#define PRIORITY_USER_INITIATED 500
+#define CONSTRAINT_ANYTIME 100
+#define CONSTRAINT_USER_INITIATED 500
+
+/* changeModes for Main Screen. A take marks the screen taken (the session's idle checks then expect no screen
+ * traffic); an untake clears it. constraint: the take and borrow constraints of a Take. */
+static int change_screen(struct airplay_server *server, bool take, int constraint, const char *reason)
+{
+    struct ap_pl *command = ap_pl_dict(), *params = ap_pl_dict();
+    struct ap_pl *resources = ap_pl_array(), *res = ap_pl_dict();
+    ap_pl_set(res, "resourceID", ap_pl_uint(1)); /* Main Screen */
+    ap_pl_set(res, "transferType", ap_pl_uint(take ? TRANSFER_TAKE : TRANSFER_UNTAKE));
+    if (take) {
+        ap_pl_set(res, "transferPriority", ap_pl_uint(PRIORITY_USER_INITIATED));
+        ap_pl_set(res, "takeConstraint", ap_pl_uint((uint64_t)constraint));
+        ap_pl_set(res, "borrowConstraint", ap_pl_uint((uint64_t)constraint));
+    }
+    ap_pl_append(resources, res);
+    ap_pl_set(params, "resources", resources);
+    if (reason && *reason)
+        ap_pl_set(params, "reasonStr", ap_pl_str(reason));
+    ap_pl_set(command, "type", ap_pl_str("changeModes"));
+    ap_pl_set(command, "params", params);
+
+    pthread_mutex_lock(&server->lock);
+    struct ap_session *s = current_session(server);
+    int rc = -1;
+    if (s) {
+        bool was = atomic_load(&s->screen_taken) != 0;
+        atomic_store(&s->screen_taken, take);
+        rc = ap_session_command(s, command) == 0 ? 0 : -1;
+        if (rc != 0)
+            atomic_store(&s->screen_taken, was);
+    } else {
+        ap_pl_free(command);
+    }
+    pthread_mutex_unlock(&server->lock);
+    LOGI(TAG, "changeModes Main Screen %s (%s): rc=%d", take ? "Take" : "Untake", reason ? reason : "-", rc);
+    return rc;
+}
+
+int airplay_take_screen(struct airplay_server *server, bool take, const char *reason)
+{
+    return change_screen(server, take, CONSTRAINT_USER_INITIATED, reason);
+}
+
+/* ---- giving Main Screen back after screen mirroring ---- */
+
+/* Car tests: the phone sets CarPlay's screen up again (SETUP 110) only when asked late enough after mirroring ended.
+ * Asked at once (Untake + requestUI, or Take, Untake, requestUI): its modesChanged "screen: controller" but no SETUP
+ * 110, 6 times of 6; a requestUI 1.7 s after: none. Take, Untake and requestUI with the Untake ~2.8 s after: SETUP
+ * 110 within 0.1 s of it, 6 times of 6. So it is the time, not the Take: the first attempt waits BACK_DELAY_MS, the
+ * second is the fallback. */
+#define BACK_DELAY_MS 2500 /* from mirroring's end to the first Take; its Untake goes BACK_HOLD_MS later */
+#define BACK_ATTEMPTS 2
+static const int k_back_wait_ms[BACK_ATTEMPTS] = {2000, 2000}; /* for SETUP 110 after each attempt */
+
+#define BACK_POLL_MS 20
+#define BACK_HOLD_MS 300 /* between the Take and the Untake: time for the phone's modesChanged */
+
+static uint64_t back_ms_since(uint64_t t0)
+{
+    return (ap_monotonic_ns() - t0) / 1000000ull;
+}
+
+static bool back_stopped(struct airplay_server *server)
+{
+    return atomic_load(&server->back_cancel) || atomic_load(&server->stopping);
+}
+
+/* Waits up to ms. 1: a main screen stream was set up since base; 0: not; -1: stopped or no CarPlay session. */
+static int back_wait(struct airplay_server *server, int base, int ms)
+{
+    for (int waited = 0;; waited += BACK_POLL_MS) {
+        if (atomic_load(&server->screen_setups) != base)
+            return 1;
+        if (back_stopped(server))
+            return -1;
+        pthread_mutex_lock(&server->lock);
+        bool live = current_session(server) != NULL;
+        pthread_mutex_unlock(&server->lock);
+        if (!live)
+            return -1;
+        if (waited >= ms)
+            return 0;
+        struct timespec ts = {0, BACK_POLL_MS * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* Take, Untake, requestUI. */
+static int back_attempt(struct airplay_server *server)
+{
+    if (change_screen(server, true, CONSTRAINT_ANYTIME, "Screen mirroring ended") != 0)
+        return -1;
+    struct timespec ts = {0, BACK_HOLD_MS * 1000000L};
+    nanosleep(&ts, NULL);
+    int rc = change_screen(server, false, 0, "Screen mirroring ended");
+    return rc | airplay_request_ui(server, NULL);
+}
+
+static void back_run(struct airplay_server *server)
+{
+    uint64_t t0 = ap_monotonic_ns();
+    int base = atomic_load(&server->screen_setups);
+    int delay_ms = server->back_delay_ms > 0 ? server->back_delay_ms : BACK_DELAY_MS;
+    int early = back_wait(server, base, delay_ms);
+    if (early > 0) {
+        LOGI(TAG, "screen back: SETUP 110 at +%llu ms, before any attempt: CarPlay's screen is back",
+             (unsigned long long)back_ms_since(t0));
+        return;
+    }
+    if (early < 0) {
+        LOGI(TAG, "screen back: stopped at +%llu ms before the first attempt: %s", (unsigned long long)back_ms_since(t0),
+             back_stopped(server) ? "cancelled" : "no CarPlay session any more");
+        return;
+    }
+    for (int n = 0; n < BACK_ATTEMPTS && !back_stopped(server); n++) {
+        uint64_t ts = back_ms_since(t0);
+        int rc = back_attempt(server);
+        int wait_ms = server->back_wait_ms > 0 ? server->back_wait_ms : k_back_wait_ms[n];
+        LOGI(TAG, "screen back: attempt %d/%d (take, untake, requestUI) sent at +%llu ms (rc %d); waiting %d ms for "
+                  "SETUP 110", n + 1, BACK_ATTEMPTS, (unsigned long long)ts, rc, wait_ms);
+        int got = back_wait(server, base, wait_ms);
+        if (got > 0) {
+            LOGI(TAG, "screen back: SETUP 110 at +%llu ms, %llu ms after attempt %d: CarPlay's screen is back",
+                 (unsigned long long)back_ms_since(t0), (unsigned long long)(back_ms_since(t0) - ts), n + 1);
+            return;
+        }
+        if (got < 0) {
+            LOGI(TAG, "screen back: stopped at +%llu ms in attempt %d: %s", (unsigned long long)back_ms_since(t0),
+                 n + 1, back_stopped(server) ? "cancelled" : "no CarPlay session any more");
+            return;
+        }
+        LOGI(TAG, "screen back: no SETUP 110 after attempt %d", n + 1);
+    }
+    if (!back_stopped(server))
+        LOGW(TAG, "[airplay.screen_back.failed] no SETUP 110 %llu ms after mirroring ended, %d attempts: "
+                  "CarPlay has no picture until its session starts again",
+             (unsigned long long)back_ms_since(t0), BACK_ATTEMPTS);
+}
+
+static void *back_main(void *arg)
+{
+    struct airplay_server *server = arg;
+    back_run(server);
+    atomic_store(&server->back_running, false);   /* back, failed or stopped: airplay_screen_back_running */
+    return NULL;
+}
+
+int airplay_screen_back_running(struct airplay_server *server)
+{
+    return server && atomic_load(&server->back_running) ? 1 : 0;
+}
+
+void airplay_screen_back_cancel(struct airplay_server *server)
+{
+    if (!server)
+        return;
+    pthread_mutex_lock(&server->back_lock);
+    if (server->back_started) {
+        atomic_store(&server->back_cancel, true);
+        pthread_join(server->back_thread, NULL);
+        server->back_started = false;
+    }
+    atomic_store(&server->back_cancel, false);
+    pthread_mutex_unlock(&server->back_lock);
+}
+
+int airplay_screen_back(struct airplay_server *server)
+{
+    if (!server)
+        return -1;
+    airplay_screen_back_cancel(server);
+    if (airplay_screen_active(server)) {
+        LOGI(TAG, "screen back: CarPlay's main screen stream is open: nothing to do");
+        return 1;
+    }
+    pthread_mutex_lock(&server->back_lock);
+    atomic_store(&server->back_running, true);
+    int rc = pthread_create(&server->back_thread, NULL, back_main, server) == 0 ? 0 : -1;
+    server->back_started = rc == 0;
+    if (rc != 0)
+        atomic_store(&server->back_running, false);
+    pthread_mutex_unlock(&server->back_lock);
+    if (rc != 0)
+        LOGE(TAG, "[airplay.screen_back.thread] the screen back thread did not start: Main Screen not given back");
+    return rc;
+}
+
+int airplay_screen_active(struct airplay_server *server)
+{
+    int active = 0;
+    pthread_mutex_lock(&server->lock);
+    struct ap_session *s = current_session(server);
+    if (s && atomic_load(&s->screen_open))
+        active = 1;
+    pthread_mutex_unlock(&server->lock);
+    return active;
 }
 
 int airplay_mic_send(struct airplay_server *server, const uint8_t *payload, size_t len,

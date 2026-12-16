@@ -46,7 +46,7 @@
  * overrunning. */
 #define SHIM_ARENA_PEAK_1280x480_REF4 10543488u
 #ifndef SHIM_ARENA_BYTES
-#define SHIM_ARENA_BYTES   (7u * 1024u * 1024u + 256u * 1024u)
+#define SHIM_ARENA_BYTES   (11u * 1024u * 1024u + 768u * 1024u)
 #endif
 /* Input: one access unit (several NALs) with start codes. vdd rejects NALs >= 0x40000. */
 #define SHIM_IN_BYTES      (0x40000u + 4096u)

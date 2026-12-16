@@ -120,8 +120,10 @@ static bool read_full(struct ap_screen *sc, uint8_t *buf, size_t len, uint64_t *
         if (n == AP_NET_CLOSED)
             return false;
         if (n == AP_NET_TIMEOUT) {
-            if (idle_ms > 0 &&
-                ap_monotonic_ns() - *last_rx_ns >= (uint64_t)idle_ms * 1000000ull) {
+            if (atomic_load(&sc->session->screen_taken)) {
+                *last_rx_ns = ap_monotonic_ns();
+            } else if (idle_ms > 0 &&
+                       ap_monotonic_ns() - *last_rx_ns >= (uint64_t)idle_ms * 1000000ull) {
                 if (reason)
                     *reason = "idle timeout";
                 return false;
@@ -137,6 +139,12 @@ static bool read_full(struct ap_screen *sc, uint8_t *buf, size_t len, uint64_t *
 static void handle_config(struct ap_screen *sc, const uint8_t *body, size_t len)
 {
     struct airplay_server *server = sc->session->server;
+    /* Car test: when CarPlay's screen comes back after mirroring, the phone first sends a codec packet with no body,
+     * then the avcC ~130 ms later. An empty one names no codec: not passed on (it would read as H.265). */
+    if (len == 0) {
+        LOGI(TAG, "video codec config type=%d with no body: no codec named, the next one is waited for", sc->type);
+        return;
+    }
     enum airplay_video_codec codec = AIRPLAY_VIDEO_H265;
     const uint8_t *record = body;
     size_t record_len = len;
@@ -347,12 +355,21 @@ static void *screen_main(void *arg)
     }
     free(body);
     if (!atomic_load(&sc->closed)) {
-        LOGW(TAG, "screen stream ended type=%d reason=%s frames=%llu", sc->type, reason,
-             (unsigned long long)sc->frames);
-        /* The phone only drops the main screen stream when the session is
-         * over. The session carries on without the cluster. */
-        if (sc->type == AIRPLAY_STREAM_MAIN_SCREEN)
-            ap_session_kill(sc->session, "screen stream ended");
+        if (sc->type == AIRPLAY_STREAM_MAIN_SCREEN && atomic_load(&sc->session->screen_taken) &&
+            strcmp(reason, "peer EOF") == 0) {
+            atomic_store(&sc->session->screen_open, false);
+            LOGI(TAG, "screen stream type=%d closed by peer while Main Screen is taken (frames=%llu)",
+                 sc->type, (unsigned long long)sc->frames);
+        } else {
+            LOGW(TAG, "screen stream ended type=%d reason=%s frames=%llu", sc->type, reason,
+                 (unsigned long long)sc->frames);
+            /* The phone only drops the main screen stream when the session is
+             * over. The session carries on without the cluster. */
+            if (sc->type == AIRPLAY_STREAM_MAIN_SCREEN) {
+                atomic_store(&sc->session->screen_open, false);
+                ap_session_kill(sc->session, "screen stream ended");
+            }
+        }
     }
     return NULL;
 }

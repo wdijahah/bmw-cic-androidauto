@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum audio_codec { AUDIO_AAC_LC, AUDIO_OPUS, AUDIO_LPCM };
+enum audio_codec { AUDIO_AAC_LC, AUDIO_OPUS, AUDIO_LPCM, AUDIO_AAC_ELD };
 
 struct audio;
 struct audio_stream;
@@ -23,7 +23,7 @@ void audio_stop(struct audio *a);
 struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum audio_codec codec,
                                        int sample_rate, int channels);
 /* Queues one packet as the stream delivers it: interleaved signed 16-bit
- * big-endian PCM, or one raw AAC-LC access unit, in sequence order (other
+ * big-endian PCM, or one raw AAC-LC or AAC-ELD access unit, in sequence order (other
  * codecs are dropped at the open). An access unit is decoded in this call
  * (about 2 ms on the SH4, estimated). Never blocks: when the FIFO is full its
  * oldest frames are dropped. */

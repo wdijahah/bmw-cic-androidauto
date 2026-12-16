@@ -57,7 +57,8 @@
  *
  * Blob header version 2 (the native 1280 RGB route) adds two words, +0x24 / +0x28: the
  * blob's hooks for the PCI master lock (com/c64avc/shim/pcim.c). The IPC engine's only pci_master_read call
- * (file 0x6d208, 0x81eed4d4) and only pci_master_write call (file 0x6d2c8, 0x81eed594) are unconditional
+ * (file 0x6d208, 0x81eed4d4) and only pci_master_write call (file 0x6d2c8, 0x81eed594; in the 2026684 image
+ * file 0x42da8, 0x81ec3074 and file 0x42e68, 0x81ec3134) are unconditional
  * B displacements; only their 21-bit displacement changes, to the hook, which must be 4-aligned and within
  * +-4 MiB of the call's fetch packet. Each must hold its stock word (or, in a source with a blob record, the
  * word for that blob's hook) before anything is written; the FNV check sees them as stock words. A v1 blob
@@ -200,6 +201,33 @@ static const struct {
     }, 0x819f3960u, 0x81ec0000u,
     {   /* pciipc_stream_dma_step: B pci_master_read (0x81f8cd38), B pci_master_write (0x81f8cc48) */
         { 0x6d208L, 0x81eed4d4u, 0x013f0f10u }, { 0x6d2c8L, 0x81eed594u, 0x013ed910u },
+    } },
+    /* CIC B1003-500-0947B's image (build "Sep 4 2009", H.264 1.9.4.25), untested on hardware. The
+     * 2356132 row's sites mapped by word alignment of the two images (cross-checked from the 2362232 row);
+     * AVPipeReady was recompiled, the other functions around the sites are the same code. Its IPC code starts
+     * the main code section, so the hook sites are elsewhere. Its own data ends at 0x819c7f18: the gap
+     * is larger than in the 2010 images. Blob h264blob_2026684.bin, linked at 0x819f70e0 like 2363004's. */
+    { "2026684", 2026684L, 0x819c70a0u, 0x8b989a16u, {
+        { 0x065874L, 0x02016829u, 0x02028029u, 0x02019029u },   /* width <= 1280 (prev_w = 800) */
+        { 0x18dd9cL, 0x02801728u, 0x028019a8u },
+        { 0x05d0b8L, 0x00140274u, 0x00000000u },   /* no frame dropping after a late frame */
+        /* AVPipeReady 0x81eda6b4 = first video PTS (0x818c15e8) != -1 */
+        { 0x05a3e8L, 0x025e0e28u, 0x018af428u }, { 0x05a3ecL, 0x02c0b229u, 0x01c0c668u },
+        { 0x05a3f0L, 0x020aac2au, 0x020c0264u }, { 0x05a3f4L, 0x0240c669u, 0x000c0362u },
+        { 0x05a3f8L, 0x02b35c2au, 0x00004000u }, { 0x05a3fcL, 0x02c0f769u, 0x0213ea58u },
+        { 0x05a400L, 0x0240c66bu, 0x02102dd8u },
+    }, {
+        /* cal_viddec_fxns 0x81973f84.. (.cinit record at file 0x0f314c) */
+        { 0x0f3158L, 0x8196c984u }, { 0x0f315cL, 0x8196c9c0u }, { 0x0f3160L, 0x8196c97cu },
+        { 0x0f3164L, 0x8196cd70u }, { 0x0f3168L, 0x8196cf04u }, { 0x0f316cL, 0x8196d864u },
+        { 0x0f3170L, 0x8196c85cu }, { 0x0f3174L, 0x8196c854u }, { 0x0f3178L, 0x8196db60u },
+        { 0x0f317cL, 0x8196e254u }, { 0x0f3180L, 0x8196e5bcu }, { 0x0f3184L, 0x8196e5f4u },
+        /* cal_idma2_fxns 0x81973fb8.. (.cinit record at file 0x0f318c) */
+        { 0x0f3198L, 0x8196c7b4u }, { 0x0f319cL, 0x8196e640u }, { 0x0f31a0L, 0x8196e684u },
+        { 0x0f31a4L, 0x8196e6bcu },
+    }, 0x819c7f18u, 0x81ec0000u,
+    {   /* pciipc_stream_dma_step: B pci_master_read (0x81f4c5b8), B pci_master_write (0x81f4c4c8) */
+        { 0x042da8L, 0x81ec3074u, 0x0112ab10u }, { 0x042e68L, 0x81ec3134u, 0x01127510u },
     } },
     { "2356132-20100420", 2356132L, 0x819dd8a0u, 0x8319b024u, {
         { 0x0996f8L, 0x02016829u, 0x02028029u, 0x02019029u },   /* width <= 1280 (prev_w = 800) */

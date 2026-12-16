@@ -133,9 +133,13 @@ static struct {
     int regflip, regflip_logged, ruf_logged;
     int learn_left, learn_logged, applied_logged;   /* addresses computed, checked after a driver update */
     uint32_t da[L1_NSURF];
-    /* L1's window: the picture's width (l1_set_width), centred. win_wp / win_ws are what l1c_locked writes
-     * (0 / 479 << 16 | 1280 for the full screen, the driver's own values for our 1279x479 viewports). */
+    /* L1's window: the width of the picture in the front surface, centred. l1_flip sets it with the surface it
+     * flips to, so l1c_locked and regs_put_locked write both in the same register update (one vsync). 0 / 0 is the
+     * full screen (0 / 479 << 16 | 1280, the driver's own values for our 1279x479 viewports). */
     uint32_t win_wp, win_ws;
+    /* The stream's width from its SPS (l1_set_width, screen thread, one aligned store, no lock): used for the
+     * window only when the DSP does not report its pictures' width (CPR_YCC_W 0: a DSP build without it). */
+    volatile unsigned sps_w;
     int ruf_late;                    /* the last RUF wait ended without the hardware applying the registers */
     unsigned long rflips, rflip_gf, reg_fixes, ruf_timeouts, stats_rflips, late_flips;
     double ruf_max_ms;
@@ -334,7 +338,8 @@ static void window_calc(unsigned w, uint32_t *wp, uint32_t *ws)
     *wp = (uint32_t)((L1_W - w) / 2) & ~1u;
 }
 
-/* The window as l1c_locked and regs_put_locked write it (before the first l1_set_width: the full screen). */
+/* The window as l1c_locked and regs_put_locked write it: the front surface's picture's (l1_flip), the full screen
+ * before the first picture. */
 static void window_get_locked(uint32_t *wp, uint32_t *ws)
 {
     if (!L1S.win_ws) {
@@ -366,7 +371,7 @@ static void l1c_locked(int why)
     r[L1R_L1DA] = da;
     r[L1R_L1DA2] = da;
     r[L1R_L1M] = L1M_OURS;
-    /* The driver programmed the window from our 1279x479 viewports: cut it to the picture (l1_set_width) */
+    /* The driver programmed the window from our 1279x479 viewports: cut it to the front picture's width */
     r[L1R_L1WP] = wp;
     r[L1R_L1WS] = ws;
     r[L1R_DCM2] = 3u;                    /* RUM | RUF, as devg-carmine writes it */
@@ -657,7 +662,7 @@ static void handback_locked(const char *why)
         } while (rc2 != 0 && ++tries < 3);
     }
     if (L1S.regs && L1S.win_ws && (L1S.win_wp != 0 || L1S.win_ws != L1_WS_FULL)) {
-        /* we cut the window (l1_set_width): the capture (camera, DVD, AUX) gets the full screen back */
+        /* we cut the window (a picture narrower than L1_W): the capture (camera, DVD, AUX) gets the full screen back */
         L1S.regs[L1R_L1WP] = 0;
         L1S.regs[L1R_L1WS] = L1_WS_FULL;
         L1S.regs[L1R_DCM2] = 3u;
@@ -1117,6 +1122,7 @@ int l1_setup(struct l1_surface s[L1_NSURF], const char **code)
     L1S.nopic = 1;
     L1S.front = 0;
     L1S.ycc = 0;
+    L1S.win_wp = L1S.win_ws = 0;         /* no picture in the new surfaces yet: the full screen until one is flipped */
     L1S.full_warned = 0;
     /* HmiMain's latest list on display 0 had cid 28: blocked from the start */
     L1S.blocked = L1S.last_list_28;
@@ -1212,27 +1218,37 @@ void l1_assert(const char *why)
 
 void l1_set_width(unsigned w)
 {
-    uint32_t wp, ws;
-    volatile uint32_t *r;
-    window_calc(w, &wp, &ws);
-    pthread_mutex_lock(&g_l1m);
-    if (L1S.win_ws == ws && L1S.win_wp == wp) {
-        pthread_mutex_unlock(&g_l1m);
+    if (L1S.sps_w == w)
         return;
-    }
+    L1S.sps_w = w;                       /* no lock, no register: the flip thread reads it at its next flip */
+    LOGI(TAG, "stream SPS %u px wide: L1's window follows each picture's width as the DSP reports it (this width "
+              "only if the DSP does not report one)", w);
+}
+
+/* The window of the picture l1_flip is about to put on L1: its width as the DSP reports it with the picture
+ * (CPR_YCC_W), else the stream's SPS width. Logged when it changes. */
+static void window_for_picture_locked(uint32_t ycc)
+{
+    unsigned w = (ycc & CPR_YCC_VALID) ? CPR_YCC_W(ycc) : 0u, from_dsp = w != 0;
+    uint32_t wp, ws;
+    int was_cut = L1S.win_ws && (L1S.win_wp || L1S.win_ws != L1_WS_FULL);
+    if (!w)
+        w = L1S.sps_w;
+    window_calc(w, &wp, &ws);
+    if (wp == L1S.win_wp && ws == L1S.win_ws)
+        return;
     L1S.win_wp = wp;
     L1S.win_ws = ws;
-    r = L1S.regs;
-    LOGI(TAG, "picture %u px wide: L1 window x %u, width %u (L1WP 0x%08x, L1WS 0x%08x)%s", w, (unsigned)(wp & 0xffffu),
-         (unsigned)(ws & 0xffffu), (unsigned)wp, (unsigned)ws,
-         L1S.asserting && r && l1_ours_locked() ? ", applied now" : ", at the next take");
-    if (L1S.asserting && r && l1_ours_locked()) {   /* a format change within the stream */
-        r[L1R_L1WP] = wp;
-        r[L1R_L1WS] = ws;
-        r[L1R_DCM2] = 3u;
-        ruf_wait_locked();
-    }
-    pthread_mutex_unlock(&g_l1m);
+    if (!was_cut && wp == 0 && ws == L1_WS_FULL)
+        return;                          /* the full screen, as without a window: nothing to log */
+    if (from_dsp)
+        LOGI(TAG, "L1 window x %u, width %u (L1WP 0x%08x, L1WS 0x%08x) with this picture's flip: the picture is %u px "
+                  "wide (DSP)", (unsigned)(wp & 0xffffu), (unsigned)(ws & 0xffffu), (unsigned)wp, (unsigned)ws, w);
+    else
+        LOGI(TAG, "L1 window x %u, width %u (L1WP 0x%08x, L1WS 0x%08x) with this picture's flip: stream SPS %u px "
+                  "wide (0: none yet); the DSP does not report its pictures' width, so pictures decoded before that "
+                  "SPS may show in this window", (unsigned)(wp & 0xffffu), (unsigned)(ws & 0xffffu), (unsigned)wp,
+             (unsigned)ws, w);
 }
 
 int l1_flip(int idx, uint32_t ycc)
@@ -1242,7 +1258,9 @@ int l1_flip(int idx, uint32_t ycc)
         return 22;                       /* not a surface of ours: nothing touched (rgb_route.c never passes one) */
     pthread_mutex_lock(&g_l1m);
     L1S.front = idx;
-    if ((ycc & CPR_YCC_VALID) && ycc != L1S.ycc) {
+    /* the window goes with the surface: both are written below in one register update, applied at one vsync */
+    window_for_picture_locked(ycc);
+    if ((ycc & CPR_YCC_VALID) && (ycc & ~CPR_YCC_W_MASK) != (L1S.ycc & ~CPR_YCC_W_MASK)) {
         LOGI(TAG, "colour: ycc 0x%08x: %s range out, stream matrix %u %s range%s%s -> L1 matrix BT.601 limited (reset)",
              (unsigned)ycc, (ycc & CPR_YCC_FULL) ? "full" : "limited", (unsigned)CPR_YCC_MC(ycc),
              (ycc & CPR_YCC_SFULL) ? "full" : "limited", (ycc & CPR_YCC_REMAT) ? ", re-matrixed 709->601" : "",
@@ -1406,6 +1424,8 @@ void l1_test_reset(void)
     memset(L1S.s, 0, sizeof L1S.s);
     L1S.nsurf = 0;
     L1S.ycc = 0;
+    L1S.win_wp = L1S.win_ws = 0;
+    L1S.sps_w = 0;
     L1S.full_warned = 0;
     pthread_mutex_unlock(&g_l1m);
 }

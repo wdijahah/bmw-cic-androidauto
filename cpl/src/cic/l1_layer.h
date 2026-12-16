@@ -118,14 +118,17 @@ void l1_assert(const char *why);
 /* Screen thread, when the phone's SPS gives a new picture width. The DSP writes a picture narrower than L1_W at
  * column 0 of the 1280x480 surfaces and never clears the columns to its right, so L1's window (L1WP / L1WS) is cut to
  * the picture's width and centred; the screen beside it stays black. 0 or L1_W (CarPlay) is the full screen, exactly
- * as before. Applied at once while L1 is ours, else at the next take. */
+ * as before. The window is not written here: l1_flip writes it with each picture's surface, in the same register
+ * update, from the width the DSP reports with that picture (CPR_YCC_W). This width stands in only when the DSP does
+ * not report one. Takes no lock and never waits. */
 void l1_set_width(unsigned w);
 /* HmiMain's show lists on display 0 so far (through the hook; the plugin's own, by dlsym, are not counted). The
  * plugin re-shows its list only when this count changes, since blindly re-showing blanks L1 each time. */
 unsigned long l1_hmi_shows(void);
 /* Flip thread: picture in surface idx (0..L1_NSURF-1) is the new front (re-assert with it while taken), its ycc
- * word. 0: done, and the surface that was on screen before is off it (applied at a vsync, or L1 is not on screen):
- * the DSP may be told so (ack). L1_FLIP_LATE: written, but the hardware did not apply it (no vsync in the RUF wait):
+ * word (with CPR_YCC_W, the picture's width: L1's window, written in the same update as the surface). 0: done, and
+ * the surface that was on screen before is off it (applied at a vsync, or L1 is not on screen): the DSP may be told
+ * so (ack). L1_FLIP_LATE: written, but the hardware did not apply it (no vsync in the RUF wait):
  * the old front may still be scanned out, so no ack; called again at the next poll. L1_FLIP_TAKE_FAILED: the take
  * after a stall failed. Else gf_layer_update's rc (positive; 22 for an idx that is no surface). */
 #define L1_FLIP_TAKE_FAILED (-2)

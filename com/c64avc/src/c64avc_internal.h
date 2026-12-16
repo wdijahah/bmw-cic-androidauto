@@ -174,6 +174,7 @@ typedef struct c64avc_dpb {
     int32_t  prev_frame_num_offset;
     uint32_t decode_cnt;
     uint8_t  cur_slot;
+    uint8_t  alloc_mb_h;                /* max MB rows backed by SDRAM DPB slots (uses existing tail padding) */
 } c64avc_dpb_t;
 
 /* ---------------- Compact Neighbor Metadata (48 B per MB, fits in L2STATE) ---------------- */

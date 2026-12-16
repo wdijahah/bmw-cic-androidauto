@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blob_patch.py [--image 2356132|2363004|2362340|2362232] BUILD_DSP_DIR [STOCK_IMAGE]: write BUILD_DSP_DIR/blob_patch.json, the facts the image
+"""blob_patch.py [--image 2356132|2363004|2362340|2362232|2026684] BUILD_DSP_DIR [STOCK_IMAGE]: write BUILD_DSP_DIR/blob_patch.json, the facts the image
 patch (dspload) needs, read from blob.bin's header. With STOCK_IMAGE the original .cinit words are checked
 against the stock dvd_dm642.bin (read only). Refuses (exit 1) on any inconsistency."""
 import hashlib
@@ -14,13 +14,16 @@ IMAGES = {
     2363004: (0x819f70e0, 0x1362e4, 0x81983ba0, 0x136324, 0x81983bd4, 0x240e78),
     2362340: (0x819f70e0, 0x136074, 0x81983b00, 0x1360b4, 0x81983b34, 0x240be0),
     2362232: (0x819f70e0, 0x135fd4, 0x81983b80, 0x136014, 0x81983bb4, 0x240b74),
+    2026684: (0x819f70e0, 0x0f314c, 0x81973f80, 0x0f318c, 0x81973fb4, 0x1eecb8),
 }
 MAGIC = 0x42435641               # 'AVCB' (bytes 41 56 43 42 in blob.bin)
 HEADER_VERSIONS = (1, 2)
 HEADER_FIELDS = ["magic", "version", "init", "fxns", "idma2", "orig_cal", "orig_idma2", "blob_end", "stats"]
 HEADER_V2_FIELDS = ["ipc_read_hook", "ipc_write_hook"]
-# the IPC call sites dspload re-points at the v2 hooks: (address, fetch packet); B reach +-4 MiB
+# the IPC call sites dspload re-points at the v2 hooks: (address, fetch packet); B reach +-4 MiB. The same in every
+# image but 2026684, whose IPC code starts its main code section.
 IPC_CALLS = ((0x81eed4d4, 0x81eed4c0), (0x81eed594, 0x81eed580))
+IPC_CALLS_BY_IMAGE = {2026684: ((0x81ec3074, 0x81ec3060), (0x81ec3134, 0x81ec3120))}
 GAP_END = 0x81ec0000
 
 
@@ -50,7 +53,7 @@ def main() -> int:
     hdr = dict(zip(HEADER_FIELDS, struct.unpack_from("<9I", blob, 0)))
     if hdr["magic"] == MAGIC and hdr["version"] >= 2:
         hdr.update(zip(HEADER_V2_FIELDS, struct.unpack_from("<2I", blob, 0x24)))
-        for name, (site, fp) in zip(HEADER_V2_FIELDS, IPC_CALLS):
+        for name, (site, fp) in zip(HEADER_V2_FIELDS, IPC_CALLS_BY_IMAGE.get(image, IPC_CALLS)):
             disp = hdr[name] - fp
             if hdr[name] % 4 or not -0x400000 <= disp < 0x400000:
                 die("%s %#x out of B reach of %#x" % (name, hdr[name], site))

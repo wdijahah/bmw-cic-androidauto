@@ -1,5 +1,5 @@
-/* Finding and changing AuxIn's input name in CicHighEceUsaSecond: the part that
- * needs no QNX (it runs on a host too).
+/* Finding and changing AuxIn's input name in the CIC's Second process
+ * (CicHigh*Second): the part that needs no QNX (it runs on a host too).
  *
  * Second keeps the name as a CHBString body on its heap (same layout on B1009
  * and B1107): +0 reference count, +4 capacity, +8 length in bytes, +12 length
@@ -67,6 +67,29 @@ typedef struct {
   void (*pause)(void *ctx, int ms);
   void (*say)(void *ctx, const char *what, u32 a, u32 b);
 } ax_io;
+/* Match the CIC High Second process basename across regions:
+ * CicHigh<Region>Second (e.g. CicHighEceUsaSecond, CicHighAsnSecond).
+ * The middle region tag must be ASCII letters/digits/underscore only. */
+static int ax_is_second_name(const char *name) {
+  size_t len, i;
+  if (!name)
+    return 0;
+  len = strlen(name);
+  if (len < 13) /* 7 ("CicHigh") + 6 ("Second") */
+    return 0;
+  if (memcmp(name, "CicHigh", 7))
+    return 0;
+  if (memcmp(name + len - 6, "Second", 6))
+    return 0;
+  for (i = 7; i < len - 6; ++i) {
+    unsigned char c = (unsigned char)name[i];
+    int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+             (c >= '0' && c <= '9') || c == '_';
+    if (!ok)
+      return 0;
+  }
+  return 1;
+}
 static u32 ax_le(const unsigned char *p) {
   return p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
 }
@@ -462,8 +485,9 @@ static int ax_probe_state(const ax_io *io, const u32 *state, int n,
 
 enum { AX_NOSVS_LEN = 0x54, AX_NOSVS_TAIL = 64, AX_NOSVS_CHUNK = 16384 };
 static const u32 ax_nosvs_addrs[] = {
-    0x082d7e94u /* B1107-501-1121A / M11222A, E89 9283417A */,
-    0x082c3124u /* B1009-500-1019C */};
+    0x082d7e94u /* B1107-501-1121A / M11222A, E89 9283417A (ECE/US) */,
+    0x082c3124u /* B1009-500-1019C (ECE/US) */,
+    0x0821f158u /* B1107-501-1123L / B1203-490-1143A (Asia) */};
 static const unsigned char ax_nosvs_orig[4] = {0xe6, 0x2f, 0x10, 0xd0};
 static const unsigned char ax_nosvs_body[60] = {
     0x22, 0x4f, 0x0b, 0x40, 0xf3, 0x6e, 0x19, 0x91, 0x10, 0x30, 0x0a, 0x8d,

@@ -10,8 +10,9 @@
  *     NAL units without SPS/PPS, PTS = CLOCK_MONOTONIC at arrival, idr flag;
  *   - nothing is written while no reader is attached (reader_pid), and after
  *     any drop nothing until the next IDR, as libcicaa;
- *   - want_idr (set by cicaalive when it attaches or resyncs) -> the key frame
- *     request hook (dsp_hooks.h), from a poller thread every 50 ms, because
+ *   - want_idr (set by cicaalive when it attaches or resyncs: 1, or is behind:
+ *     2) -> the key frame request hook (dsp_hooks.h) with its reason
+ *     (KEY_FRAME_NEED, KEY_FRAME_CATCH_UP), from a poller thread every 50 ms, because
  *     the phone may send no frame at all while its screen is still. A drop
  *     with a reader attached asks for a key frame too (at most once a second);
  *     libcicaa does not, it waits for the reader's request. */
@@ -215,10 +216,10 @@ static void clock_offer(dsp_vring_hdr *r)
 
 /* ---------------- key frame hook (dsp_hooks.h) ---------------- */
 static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
-static void (*g_hook)(void *user);
+static void (*g_hook)(void *user, enum key_frame_reason reason);
 static void *g_hook_user;
 
-void video_dsp_set_key_frame_request(void (*request)(void *user), void *user)
+void video_dsp_set_key_frame_request(void (*request)(void *user, enum key_frame_reason reason), void *user)
 {
     pthread_mutex_lock(&g_hook_lock);
     g_hook = request;
@@ -228,19 +229,19 @@ void video_dsp_set_key_frame_request(void (*request)(void *user), void *user)
 
 /* 1 if the hook was there. Called with the lock held, so once
  * video_dsp_set_key_frame_request(NULL, ...) returns no call is running. */
-static int request_key_frame(void)
+static int request_key_frame(enum key_frame_reason reason)
 {
     int done = 0;
     pthread_mutex_lock(&g_hook_lock);
     if (g_hook) {
-        g_hook(g_hook_user);
+        g_hook(g_hook_user, reason);
         done = 1;
     }
     pthread_mutex_unlock(&g_hook_lock);
     return done;
 }
 
-int video_dsp_request_key_frame(void) { return request_key_frame(); }
+int video_dsp_request_key_frame(enum key_frame_reason reason) { return request_key_frame(reason); }
 
 /* ---------------- poller thread ---------------- */
 static int pid_alive(uint32_t pid)
@@ -259,6 +260,7 @@ static void *poller_main(void *arg)
         struct timespec t = {0, POLL_MS * 1000000L};
         uint64_t now = dsp_now_us();
         int configured, self;
+        uint32_t ask;
         /* cicaalive sets reader_pid before want_idr when it attaches: look at
          * the pid at once then, or the IDR asked for below can arrive while
          * reader_alive is still 0 and be dropped (up to ALIVE_CHECK_US). */
@@ -279,19 +281,28 @@ static void *poller_main(void *arg)
         self = v->self_idr;
         pthread_mutex_unlock(&v->lock);
         /* Served only once a screen stream is configured: before that the
-         * phone's first frame is an IDR anyway, and the request stays set. */
-        if (configured && v->ring->want_idr) {
-            if (request_key_frame()) {
-                v->ring->want_idr = 0;
+         * phone's first frame is an IDR anyway, and the request stays set.
+         * want_idr 2 is cicaalive catching up (dsp_hooks.h); while frames
+         * were dropped here too, the references are lost whatever it says. */
+        ask = v->ring->want_idr;
+        if (configured && ask) {
+            enum key_frame_reason why = ask == KEY_FRAME_CATCH_UP && !self ? KEY_FRAME_CATCH_UP : KEY_FRAME_NEED;
+            if (request_key_frame(why)) {
+                /* a new ask written since the read (e.g. 1 over 2) is served at the next poll */
+                if (v->ring->want_idr == ask)
+                    v->ring->want_idr = 0;
                 v->idr_asks++;
                 pthread_mutex_lock(&v->lock);
                 v->self_idr = 0;
                 pthread_mutex_unlock(&v->lock);
                 last_self = now;
-                LOGI(TAG, "key frame requested (cicaalive asked)");
+                if (why == KEY_FRAME_CATCH_UP)
+                    LOGD(TAG, "key frame requested (cicaalive is behind)");
+                else
+                    LOGI(TAG, "key frame requested (cicaalive asked)");
             }
         } else if (configured && self && now - last_self >= SELF_IDR_US) {
-            if (request_key_frame()) {
+            if (request_key_frame(KEY_FRAME_NEED)) {
                 last_self = now;
                 LOGD(TAG, "key frame requested (frames dropped, waiting for an IDR)");
             }
@@ -309,6 +320,10 @@ struct video *video_open(struct display *display, const char *dump_path)
 {
     struct video *v = calloc(1, sizeof(*v));
     (void)display;
+    /* A new stream: the last one's picture width (l1_set_width) is not this one's. L1's window is the full screen
+     * until this stream's SPS gives its width, so a stream whose SPS is never parsed is not shown in a window cut
+     * for an earlier, narrower picture. */
+    l1_set_width(0);
     if (!v)
         return NULL;
     pthread_mutex_init(&v->lock, NULL);
@@ -372,7 +387,7 @@ static void check_limits(const struct dsp_sps *s, int cabac)
     if (cpr_stream_on() && (s->width != 1280 || s->height != 480))
         LOGW(TAG, "RGB route offered 1280x480 but the phone sends %ux%u: the DSP writes it at 0,0 of "
                   "the 1280x480 displayable; the rest of the buffer is not cleared (L1's window is cut to the "
-                  "picture's width and centred)",
+                  "picture's width and centred, from the flip of the first picture of that width)",
              s->width, s->height);
     if (s->width > DSP_SQUEEZE_WIDTH)
         LOGI(TAG, "width %u > %u: %s", s->width, DSP_SQUEEZE_WIDTH,
@@ -431,8 +446,9 @@ static int store_params(struct video *v, const uint8_t *sps, size_t nsps, const 
         v->ring->height = s.height;
         l1_set_width(s.width);           /* narrower than 1280 (screen mirroring): L1's window cut and centred */
     } else {
-        LOGW(TAG, "SPS not parsed: size left at %ux%u", (unsigned)v->ring->width,
+        LOGW(TAG, "SPS not parsed: size left at %ux%u, L1's window the full screen", (unsigned)v->ring->width,
              (unsigned)v->ring->height);
+        l1_set_width(0);                 /* width not known: the whole surface, not a window cut for another width */
     }
     dsp_vring_set_config(v->ring, avcc, (uint32_t)n);
     v->need_idr = 1;

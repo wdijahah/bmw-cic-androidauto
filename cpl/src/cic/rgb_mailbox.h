@@ -50,6 +50,11 @@
 #define CPR_YCC_SFULL    0x10000u        /* the stream's video_full_range_flag */
 #define CPR_YCC_REMAT    0x20000u        /* re-matrixed BT.709 -> BT.601 */
 #define CPR_YCC_COMPR    0x40000u        /* range compressed full -> limited (lim) */
+/* bits 19..30: the picture's width as written into the surface (its cropped width, at most the host block's width,
+ * even); 0 from a DSP build that does not report it. L1's window follows it (l1_flip). */
+#define CPR_YCC_W_SHIFT  19
+#define CPR_YCC_W_MASK   (0xfffu << CPR_YCC_W_SHIFT)
+#define CPR_YCC_W(w)     (((w) & CPR_YCC_W_MASK) >> CPR_YCC_W_SHIFT)
 #define CPR_HF_NO_QDMA   0x1u            /* host block +0x34 flags: convert through cache (no L2 strips + QDMA) */
 #define CPR_HF_NO_YIELD  0x2u            /* never hand vdd's Scratch pool on inside a decode call */
 #define CPR_HF_NO_EARLY  0x4u            /* no early rows: set by libcicplay unless CPL_EARLY_ON exists */
@@ -85,7 +90,7 @@ enum {
     CPR_D_MAGIC = 16, CPR_D_DONE_SEQ, CPR_D_DONE_BUF, CPR_D_SAME, CPR_D_PICTURES, CPR_D_DROPS,
     CPR_D_STATE, CPR_D_LAST_ERR, CPR_D_CONV_US, CPR_D_PCI_US, CPR_D_SESSION, CPR_D_CFG_SEQ,
     CPR_D_DECODED, CPR_D_SKIPPED,
-    /* +0x78: YCbCr parameters of done_seq's picture (CPR_YCC_*). Written with the body;
+    /* +0x78: YCbCr parameters and width of done_seq's picture (CPR_YCC_*). Written with the body;
      * cleared by the host at a new session. */
     CPR_D_YCC,
     /* +0x7c: the DSP's contract version, written with the body in every block write.

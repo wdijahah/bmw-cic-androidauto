@@ -301,8 +301,8 @@ static unsigned g_vo_noclock;            /* DSP sessions whose clock did not sta
  * When heavy scenes temporarily take longer to decode than the incoming frame interval, keeping only a
  * few pictures in flight to the DSP (video_wait: vpics) lets the excess wait in the host ring where it
  * can be dropped cleanly:
- *  - when the oldest waiting picture exceeds CU_AGE_US, request a key frame (at most once per CU_ASK_US)
- *    while continuing to feed queued pictures so display does not stall;
+ *  - when the oldest waiting picture exceeds CU_AGE_US, request a key frame (want_idr 2: catch-up; at most once
+ *    per CU_ASK_US) while continuing to feed queued pictures so display does not stall;
  *  - once a key frame arrives in the ring, drop everything before it (a key frame is never dropped).
  * libcicplay counts every frame it enqueues so the DSP can skip redundant outputs while behind; dropped
  * frames are reported back via ring pad[3] = session << 16 | dropped (mod 2^16) when record.pad has bit 0 set. */
@@ -357,7 +357,11 @@ static int cu_check(ring_hdr *r, const unsigned char *rbuf, uint32_t rp, uint32_
             return 1;
         }
     }
-    if (!g_cu.asked || now - g_cu.asked > CU_ASK_US) { g_cu.asked = now; r->want_idr = 1; g_pace.cu_asks++; }
+    /* 2: only behind (the references are fine), so a host whose sender cannot make a fresh IDR (screen mirroring)
+     * gives nothing again; never lowers a pending 1 (references lost). */
+    if (!g_cu.asked || now - g_cu.asked > CU_ASK_US) {
+        g_cu.asked = now; if (r->want_idr != 1u) r->want_idr = 2; g_pace.cu_asks++;
+    }
     return 0;
 }
 /* ---------------- reporting undelivered frames ----------------

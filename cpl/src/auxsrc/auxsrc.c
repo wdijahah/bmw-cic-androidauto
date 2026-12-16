@@ -2,9 +2,9 @@
  * CPPlugin (dec2, once per session, started at Connect without waiting: the
  * plugin waits for it only before the display start, which requests 0x80).
  *   auxsrc dec2   AuxIn's name AUX1 -> DEC2 (the DRA300's decoder 3, input
- *                 0x1a) in CicHighEceUsaSecond's memory. Again: checks only. A
- *                 CD1 left by an older auxsrc (state file) is switched straight
- *                 over.
+ *                 0x1a) in the CIC's Second process (CicHigh*Second). Again:
+ *                 checks only. A CD1 left by an older auxsrc (state file) is
+ *                 switched straight over.
  *   auxsrc aux1   back to AUX1 from DEC2 or an older CD1 (the addresses are in
  *                 CPL_AUXSRC_STATE); by hand only.
  *   auxsrc probe  looks only, writes nothing; exit 0 AUX1, 10 CD1 (older
@@ -31,7 +31,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SECOND "CicHighEceUsaSecond"
 #define MAX_MAPS 2048
 #define AUXSRC_PRIO 9
 static FILE *g_log;
@@ -72,8 +71,8 @@ static unsigned long now_ms(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (unsigned long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
-/* The one process whose executable is SECOND; 0 none, -1 more than one. *base:
- * where its executable is mapped. */
+/* The one process whose executable matches ax_is_second_name(); 0 none, -1
+ * more than one. *base: where its executable is mapped. */
 static int second_pid(u32 *base) {
   DIR *d = opendir("/proc");
   struct dirent *e;
@@ -97,13 +96,18 @@ static int second_pid(u32 *base) {
       continue;
     memset(&u, 0, sizeof u);
     if (devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &u, sizeof u, 0) == EOK) {
-      const char *s;
+      const char *s, *name;
       u.room[sizeof u - 1] = 0;
       s = strrchr(u.i.path, '/');
-      if (!strcmp(s ? s + 1 : u.i.path, SECOND)) {
+      name = s ? s + 1 : u.i.path;
+      if (ax_is_second_name(name)) {
         ++seen;
         pid = p;
         *base = (u32)u.i.vaddr;
+        if (g_log) {
+          fprintf(g_log, "matched process: %s pid=%d\n", name, p);
+          fflush(g_log);
+        }
       }
     }
     close(fd);

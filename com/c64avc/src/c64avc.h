@@ -28,11 +28,11 @@ extern "C" {
 #define C64AVC_PIC_B            2
 #define C64AVC_PIC_IDR          3
 
-/* Limits sized for 1280x480 with 4 refs (5 DPB buffers) */
+/* Limits sized for up to 1280x1088 with 4 refs (5 DPB buffers) */
 #define C64AVC_MAX_WIDTH        1280u
-#define C64AVC_MAX_HEIGHT       576u
+#define C64AVC_MAX_HEIGHT       1088u
 #define C64AVC_MAX_MB_W         (C64AVC_MAX_WIDTH / 16u)   /* 80 */
-#define C64AVC_MAX_MB_H         (C64AVC_MAX_HEIGHT / 16u)  /* 36 */
+#define C64AVC_MAX_MB_H         (C64AVC_MAX_HEIGHT / 16u)  /* 68 */
 #define C64AVC_MAX_REFS         4u
 #define C64AVC_MAX_DPB          (C64AVC_MAX_REFS + 1u)     /* 5 */
 #define C64AVC_PAD_Y            32u

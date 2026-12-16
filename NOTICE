@@ -72,7 +72,12 @@ Dual-licensed under BSD-2-Clause OR CC0-1.0 (used under CC0-1.0).
 
 5. FAAD2 2.11.4
 ---------------
-The AAC-LC part of libfaad, unmodified, is compiled into CPL/libcicplay.so.
+The AAC-LC part of libfaad is compiled into CPL/libcicplay.so, with AAC-ELD
+(480 samples) added by cpl/patches/faad2-2.11.4-aac-eld.patch. The patch's low
+delay window table (libfaad/eld_win.h) and filterbank follow FFmpeg's
+libavcodec/aactab.c and aac/aacdec_dsp_template.c (https://ffmpeg.org/):
+Copyright (c) 2005-2006 Oded Shimon, 2006-2007 Maxim Gavrilov and the FFmpeg
+developers, GNU Lesser General Public License v2.1 or later.
 https://github.com/FreewareAdvancedAudio/faad2 (from https://github.com/knik0/faad2)
 Copyright (C) 2003-2005 M. Bakker, Nero AG, http://www.nero.com
 Licensed under the GNU General Public License v2.0 or later (used here under
@@ -207,6 +212,23 @@ LICENCE.rtlwifi-firmware.txt at its root):
   TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
   DAMAGE.
+
+9. playfair (FairPlay v3, AirPlay screen mirroring)
+---------------------------------------------------
+Statically linked into CPL/libcicplay.so (cpl/third_party/playfair).
+https://github.com/EstebanKubata/playfair, as carried by UxPlay
+(https://github.com/FDH2/UxPlay, lib/playfair, commit 566f346).
+Licensed under the GNU General Public License v3.0
+(cpl/third_party/playfair/LICENSE.md). One local change: the byte buffers it
+reads through uint32_t pointers are 4-byte aligned (pf_align.h), as the SH4
+faults on a misaligned 32-bit access.
+
+The four fp-setup reply messages in cpl/src/airplay/ap_fairplay.c are taken
+from UxPlay's lib/fairplay_playfair.c:
+  Copyright (C) 2018  Juho Vähä-Herttua
+  Copyright (C) 2026  Omar Roth
+licensed under the GNU Lesser General Public License v2.1 or later, used here
+under the GNU General Public License v3.0 (LGPL-2.1 section 3).
 
 Not included and not covered
 ----------------------------

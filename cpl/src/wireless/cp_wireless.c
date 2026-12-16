@@ -5,6 +5,9 @@
 #include "cp_wireless.h"
 
 #include <pthread.h>
+#ifdef __QNXNTO__
+#include <sched.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +28,33 @@
 #include "wireless/rtl8821c.h"
 
 #define TAG "wireless"
+
+/* Above HmiMain's priority-12 UI threads (matching the DRA300 audio writer and cicaalive) and below
+ * CicHighEceUsaRoot (14), so HMI popups and screen transitions cannot starve Wi-Fi RX/TX. */
+#define WIRELESS_PRIO 13
+
+static void wireless_raise_prio(const char *role)
+{
+#ifdef __QNXNTO__
+    struct sched_param sp;
+    int policy = -1, was, rc;
+    memset(&sp, 0, sizeof(sp));
+    pthread_getschedparam(pthread_self(), &policy, &sp);
+    was = sp.sched_priority;
+    if (was < WIRELESS_PRIO) {
+        sp.sched_priority = WIRELESS_PRIO;
+        rc = pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+        pthread_getschedparam(pthread_self(), &policy, &sp);
+        if (rc)
+            LOGW(TAG, "wireless %s priority %d refused (rc %d): stays at %d (policy %d)",
+                 role, WIRELESS_PRIO, rc, sp.sched_priority, policy);
+        else
+            LOGI(TAG, "wireless %s priority %d -> %d (policy %d)", role, was, sp.sched_priority, policy);
+    }
+#else
+    (void)role;
+#endif
+}
 
 #define TX_QUEUE_SLOTS 96
 #define TX_FRAME_MAX 1600
@@ -196,6 +226,7 @@ static void *snd_thread_main(void *arg)
 {
     struct cp_wireless *w = arg;
     unsigned logged = 0;
+    wireless_raise_prio("snd");
     pthread_mutex_lock(&w->snd_lock);
     for (;;) {
         while (w->snd_count == 0 && !w->snd_stop)
@@ -382,6 +413,7 @@ static int net_tx_cb(void *user, const uint8_t *frame, size_t len)
 static void *tx_thread_main(void *arg)
 {
     struct cp_wireless *w = arg;
+    wireless_raise_prio("tx");
     pthread_mutex_lock(&w->tx_lock);
     for (;;) {
         while (w->tx_count == 0 && !w->tx_stop)
@@ -417,6 +449,7 @@ static void *rx_thread_main(void *arg)
     unsigned state_lines = 0;
     if (!buf)
         return NULL;
+    wireless_raise_prio("rx");
 
     int wait_ms = 250;
     while (!w->stop) {
@@ -679,6 +712,8 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
         snprintf(mdcfg.pk, sizeof(mdcfg.pk), "%s", cfg->public_key_hex);
     mdcfg.on_ctrl = cb_ctrl_found;
     mdcfg.user = w;
+    for (int i = 0; i < cfg->mdns_extra_count && i < CP_MDNS_EXTRA_MAX; i++)
+        mdcfg.extra[mdcfg.extra_count++] = cfg->mdns_extra[i];
     w->mdns = cp_mdns_start(cp_net_eth_netif(w->net), &mdcfg);
 
     struct cp_ctrl_cfg ccfg;

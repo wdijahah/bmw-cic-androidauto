@@ -13,6 +13,9 @@
  */
 #include <errno.h>
 #include <pthread.h>
+#ifdef __QNXNTO__
+#include <sched.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -418,12 +421,34 @@ void sys_mbox_free(sys_mbox_t *mbox)
 struct thread_start {
     lwip_thread_fn fn;
     void *arg;
+    const char *name;
+    int prio;
 };
 
 static void *thread_main(void *p)
 {
     struct thread_start start = *(struct thread_start *)p;
     free(p);
+#ifdef __QNXNTO__
+    if (start.prio > 0) {
+        struct sched_param sp;
+        int policy = -1, was, rc;
+        memset(&sp, 0, sizeof(sp));
+        pthread_getschedparam(pthread_self(), &policy, &sp);
+        was = sp.sched_priority;
+        if (was < start.prio) {
+            sp.sched_priority = start.prio;
+            rc = pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+            pthread_getschedparam(pthread_self(), &policy, &sp);
+            if (rc)
+                cp_log(CP_LOG_WARN, TAG, "%s priority %d refused (rc %d): stays at %d (policy %d)",
+                       start.name ? start.name : "lwip", start.prio, rc, sp.sched_priority, policy);
+            else
+                cp_log(CP_LOG_INFO, TAG, "%s priority %d -> %d (policy %d)",
+                       start.name ? start.name : "lwip", was, sp.sched_priority, policy);
+        }
+    }
+#endif
     start.fn(start.arg);
     return NULL;
 }
@@ -438,11 +463,12 @@ sys_thread_t sys_thread_new(const char *name, lwip_thread_fn thread, void *arg, 
     sigset_t all, old;
     struct thread_start *start = malloc(sizeof(*start));
     int rc;
-    (void)prio;
     if (!start)
         return NULL;
     start->fn = thread;
     start->arg = arg;
+    start->name = name;
+    start->prio = prio;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (stacksize > 0)

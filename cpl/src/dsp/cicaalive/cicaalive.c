@@ -1298,16 +1298,22 @@ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
         0x0805f258, 0, 0x00010000, 0, 0, 0, 0, 0x01e00320, 0x00480000, 0x00480000, 0, 1,
         0, 0, 0, 0, 0, 0, 0, 0x00180000, 0x0000ffff, 0x20, 0x0805e1a8 };
     unsigned char blob[92];
+    /* Stock vddSetupDecoder rejects container heights > 576 (and widths > 1280); c64avc reads the real size from SPS. */
+    unsigned bw = w > 1280u ? 1280u : w;
+    unsigned bh = h > 576u ? 480u : h;
     memcpy(blob, tpl, sizeof blob);
-    blob[0x1c] = (unsigned char)w; blob[0x1d] = (unsigned char)(w >> 8);
-    blob[0x1e] = (unsigned char)h; blob[0x1f] = (unsigned char)(h >> 8);
+    blob[0x1c] = (unsigned char)bw; blob[0x1d] = (unsigned char)(bw >> 8);
+    blob[0x1e] = (unsigned char)bh; blob[0x1f] = (unsigned char)(bh >> 8);
     memcpy(blob + 0x54, &n, 4);
     if (prop(121, 3, 0) || prop(121, 0x20, 0x80000002u) || prop(121, 0x21, 0x41564331u) ||
         prop(121, 0x24, 0x1f) || prop(30, 0, 2) || data(blob, sizeof blob) ||
         prop(121, 3, 0) || data(avcc, n)) return -1;
     if (d.mra == 0) g_vpos = 0;      /* first packet of this DSP session: empty ring */
     g_vpos += vbuf_avcc_bytes(avcc, n);   /* exact byte count stored in the DSP ES ring */
-    lg("HEADER avcC=%u %ux%u", (unsigned)n, w, h);
+    if (bw != w || bh != h)
+        lg("HEADER avcC=%u %ux%u (descriptor %ux%u)", (unsigned)n, w, h, bw, bh);
+    else
+        lg("HEADER avcC=%u %ux%u", (unsigned)n, w, h);
     return 0;
 }
 
@@ -1330,8 +1336,8 @@ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
 typedef struct { int pid; uint64_t ns; char name[PR_NAME]; } pr_ent;
 typedef struct { int tid, prio, state; uint64_t ns; } pr_thr;
 static unsigned g_procs_s;  /* procs=N: seconds between listings; 0 = off */
-static const char *const k_pr_watch[] = { "io-usb", "dev-dspipc", "devb-eide*", "io-fs*", "mme", "qdb", "CicHighEceUsaSecond",
-    "CicHighEceUsaRoot", "HmiMain", "cicaalive" };
+static const char *const k_pr_watch[] = { "io-usb", "dev-dspipc", "devb-eide*", "io-fs*", "mme", "qdb", "CicHigh*",
+    "HmiMain", "cicaalive" };
 static const char *const k_pr_threads[] = { "io-usb", "dev-dspipc", "HmiMain" };
 static struct {
     pr_ent prev[PR_N], cur[PR_N]; int nprev; int have, idle_ok; uint64_t at, idle;

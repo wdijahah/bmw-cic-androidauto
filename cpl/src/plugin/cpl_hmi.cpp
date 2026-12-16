@@ -135,8 +135,10 @@ enum {
 #endif /* !CPL_HMI_HOST_TEST */
 /* enum airplay_button values (src/airplay/airplay.h), passed through cicplay_input. */
 enum { AP_BUTTON_SELECT = 0, AP_BUTTON_HOME = 1, AP_BUTTON_BACK = 2,
+       AP_BUTTON_PLAY = 3, AP_BUTTON_PAUSE = 4, AP_BUTTON_PLAY_PAUSE = 5,
        AP_BUTTON_NEXT = 6, AP_BUTTON_PREVIOUS = 7,
        AP_BUTTON_CALL_ACCEPT = 8, AP_BUTTON_CALL_END = 9,
+       AP_BUTTON_MUTE = 10,
        AP_BUTTON_SIRI = 11 /* sent as requestSiri (down / up) */ };
 
 /* ---------------- small helpers (no printf in the plugin) ---------------- */
@@ -490,7 +492,9 @@ static void visible_event(int vis) {
 #include "iba_marshal.h"
 #include "iba_profiles.h"
 #include "ptt_scan.h"
+#include "mfl_roller.h"
 #include "tui_key_scan.h"
+#include "cpl_buttons.h"
 #include "hsct_resolve.h"
 /* HmiMain build profile (iba_profiles.h). 0 until iba_profile_select() found one;
  * until then iba_a() returns the E9x address unchanged. */
@@ -539,6 +543,11 @@ static int g_iba_suspended = 0;
 static const char* const kIbaNames[] = {"check", "request audio 0x80", "show picture", "hide picture",
  "release audio", "waiting for ACK", "display running", "finished", "failed"};
 static void* iba_off(void* p, unsigned n) { return (char*)p + n; }
+/* The connection master's members (and its listener properties) sit pxy_delta bytes off the offsets written here, and
+ * COSQNXGFLayerMgr's SetAlpha / GetAlpha / commit lm_slot_delta slots off 14 / 15 / 18: both 0 but for
+ * B1003-500-0947B (-8 and -1, iba_profiles.h). */
+static void* iba_cm(unsigned n) { return iba_off(g_iba_cm, n + (g_iba_profile ? g_iba_profile->pxy_delta : 0)); }
+static unsigned lm_slot(unsigned s) { return s + (g_iba_profile ? g_iba_profile->lm_slot_delta : 0); }
 static int iba_before(const char* tag) {
     if (g_logs) { char b[112]; unsigned n = put_str(b, 0, "BEFORE "); n = put_str(b, n, tag); b[n] = 0; clog(b); }
     if (pthread_self() != g_iba_tid) { g_iba.failed = 1; return 0; }
@@ -599,7 +608,7 @@ static int iba_signatures() {
 static int iba_list(void* proxy, unsigned offset, void* cb, int property = 0) {
     typedef int (*AddListener)(void*, void*, void*, unsigned);
     if (!iba_before("register listener")) return 0;
-    return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, offset), g_iba_target, cb, 0);
+    return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, offset + (g_iba_profile ? g_iba_profile->pxy_delta : 0)), g_iba_target, cb, 0);
 }
 /* The connection master's HighSyncConnectionTableExt (cm+0x890): every audio connection
  * that is built, as 8-byte entries {u16 connection id, u16 pad, u32 state}; the entry
@@ -615,7 +624,7 @@ static int g_hsct_on = 0;
 static char g_hsct_last[200];
 static void hsct_log(const char* why) {
     if (!g_logs || !g_hsct_on || !g_iba_cm) return;
-    void* prop = iba_off(g_iba_cm, 0x890);
+    void* prop = iba_cm(0x890);
     typedef int (*Valid)(void*);
     char b[200]; unsigned n = put_str(b, 0, "HSCT ");
     if (!((Valid)iba_a(0x08d1ae64UL))(prop)) n = put_str(b, n, "(not valid)");
@@ -671,10 +680,13 @@ static const unsigned short kDiscConns[] = {0x24, 0x27, 0x28, 0x86, 0xb4, 0xb7};
 static int ent_conns_load(void* self) {
     if (g_ent_conns_n > 0) return HSCT_OK;
     if (!self) return HSCT_ERR_ARG;
+    const char* ent_sym = HSCT_ENT_DATA_SYM;
     const unsigned char* ent = (const unsigned char*)dlsym(self, HSCT_ENT_DATA_SYM);
     const unsigned char* irt = (const unsigned char*)dlsym(self, HSCT_IRT_DATA_SYM);
     const struct HsctRDebug* rdbg = (const struct HsctRDebug*)dlsym(self, "_r_debug");
-    if (!ent || !irt || !rdbg) {
+    int no_irt = 0;   /* B1003-500-0947B: neither table, one CAudioSourceSinkData::data with entData's rows, no IRT rows */
+    if (!ent && !irt) { ent = (const unsigned char*)dlsym(self, HSCT_DATA_SYM); no_irt = ent != 0; if (no_irt) ent_sym = HSCT_DATA_SYM; }
+    if (!ent || (!irt && !no_irt) || !rdbg) {
         if (g_hsct_err != 101) {
             g_hsct_err = 101;
             char b[160]; unsigned n = put_str(b, 0, "[cpl.hsct.no_ent_syms] missing entData=");
@@ -685,8 +697,8 @@ static int ent_conns_load(void* self) {
         return HSCT_ERR_NO_SYM;
     }
     unsigned long ent_sz = 0, irt_sz = 0;
-    int rc_e = hsct_elf_sym_size(rdbg, HSCT_ENT_DATA_SYM, (unsigned long)ent, &ent_sz);
-    int rc_i = rc_e == HSCT_OK ? hsct_elf_sym_size(rdbg, HSCT_IRT_DATA_SYM, (unsigned long)irt, &irt_sz) : HSCT_OK;
+    int rc_e = hsct_elf_sym_size(rdbg, ent_sym, (unsigned long)ent, &ent_sz);
+    int rc_i = rc_e == HSCT_OK && !no_irt ? hsct_elf_sym_size(rdbg, HSCT_IRT_DATA_SYM, (unsigned long)irt, &irt_sz) : HSCT_OK;
     int rc = rc_e != HSCT_OK ? rc_e : rc_i != HSCT_OK ? rc_i :
              hsct_parse_ent_conns(ent, ent_sz, irt, irt_sz, g_ent_conns, HSCT_MAX_ENT_CONNS, &g_ent_conns_n);
     if (rc != HSCT_OK) {
@@ -711,7 +723,7 @@ static int ent_conns_load(void* self) {
 static int hsct_has(const unsigned short* ids, unsigned cnt, unsigned skip, unsigned* state = 0) {
     typedef int (*Valid)(void*);
     if (!g_iba_cm || !g_hsct_vptr) return -1;
-    void* prop = iba_off(g_iba_cm, 0x890);
+    void* prop = iba_cm(0x890);
     if (*(unsigned long*)prop != g_hsct_vptr || !((Valid)iba_a(0x08d1ae64UL))(prop)) return -1;
     unsigned count = *((unsigned char*)prop + 116);
     const unsigned char* arr = *(const unsigned char* const*)((char*)prop + 132);
@@ -740,7 +752,7 @@ static void hsct_subscribe(int need) {
         }
         return;
     }
-    unsigned long got = *(unsigned long*)iba_off(g_iba_cm, 0x890);
+    unsigned long got = *(unsigned long*)iba_cm(0x890);
     if (got != want) {
         if (g_hsct_err != 102) {
             g_hsct_err = 102;
@@ -772,7 +784,7 @@ static int iba_check(void* app) {
     ((Ctor)iba_a(0x08201c58UL))(g_iba_target); g_iba_target_live = 1;
     g_iba_cm = ((Factory)iba_a(0x08b9d1b0UL))(0);
     if (!g_iba_cm) { iba_ui(app, CPL_MSG_AUDIO_SERVICE_MISSING); return 0; }
-    if (*(unsigned long*)iba_off(g_iba_cm, 0x6c8) != iba_a(0x0920cbbcUL)) { iba_ui(app, CPL_MSG_SERVICE_LAYOUT); return 0; }
+    if (*(unsigned long*)iba_cm(0x6c8) != iba_a(0x0920cbbcUL)) { iba_ui(app, CPL_MSG_SERVICE_LAYOUT); return 0; }
 #define IBA_LIST(p, o, f) if (!iba_list(p, o, (void*)&f)) { iba_ui(app, CPL_MSG_LISTENER_FAILED); return 0; }
     IBA_LIST(g_iba_cm, 0x754, iba_audio_ack)
     IBA_LIST(g_iba_cm, 0x6f4, iba_audio_err)
@@ -969,7 +981,12 @@ static CamBuild kCamBuilds[] = {
     {"B1103-500-1049A (Build 44)", 0x0929c104UL, 0x091a1850UL, 0x08ac8df0UL, 0x4f222fe6UL, 0x88015041UL, 0x08acafa4UL, 0x08ac7f28UL, 0},
     {"B1009-500-1023AJ (Build 100)", 0x08ffc040UL, 0x08f1a264UL, 0x08a06e88UL, 0x4f222fe6UL, 0x88015041UL, 0x08a0903cUL, 0x08a05fc0UL, 1},
     {"B1009-500-1023B (Build 103)", 0x08ffb2b0UL, 0x08f19574UL, 0x08a06308UL, 0x4f222fe6UL, 0x88015041UL, 0x08a084bcUL, 0x08a05440UL, 1},
+    {"B1107-501-1123B (F10 1107)", 0x092defa8UL, 0x091df1d4UL, 0x08aec610UL, 0x4f222fe6UL, 0x88015041UL, 0x08aee7c4UL, 0x08aeb748UL, 0},
     {"B1107-501-1123I (Build 23)", 0x092e0850UL, 0x091e0a78UL, 0x08aecebcUL, 0x4f222fe6UL, 0x88015041UL, 0x08aef070UL, 0x08aebff4UL, 0},
+    {"B1107-501-1123Q (Build 41)", 0x092e18f8UL, 0x091e1adcUL, 0x08aed884UL, 0x4f222fe6UL, 0x88015041UL, 0x08aefa38UL, 0x08aec9bcUL, 0},
+    /* B1003-500-0947B: commit is COSQNXGFLayerMgr slot 17 there (lm_slot); no TUI service to hook: its TUI page
+     * (CAbstractTerminalUI) builds source 9 itself when shown, so counter26 counts only with a hook, as on B1009 */
+    {"B1003-500-0947B (Build 51)", 0x08dc6f08UL, 0x08d005bcUL, 0x088a87e8UL, 0x4f222fe6UL, 0x88015041UL, 0x088ad380UL, 0x088a7920UL, 1},
 };
 static const CamBuild* g_cam_b = 0;   /* checked: the guard works */
 /* g_cam: above, with the display's state */
@@ -993,7 +1010,7 @@ static int cam_arm() {
     unsigned long* mvt = g_iba_mgr ? *(unsigned long**)g_iba_mgr : 0;
     unsigned long* dvt = draw ? *(unsigned long**)draw : 0;
     int ok = appvt && (unsigned long)appvt + 8 == b->app_vptr && *(unsigned long*)b->appmgr == b->app_vptr &&
-             mvt && mvt[18] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
+             mvt && mvt[lm_slot(18)] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
              *(const unsigned long*)(b->commit + 4) == b->commit_sig1 &&
              dvt && dvt[11] == b->draw_begin && dvt[9] == b->draw_end;
     clog_val("camera guard armed", ok ? 1 : 0);
@@ -1027,12 +1044,12 @@ static void cam_give_back() {
     int i = menu_find_layer(); if (i < 0) i = g_menu_idx;
     if (i >= 0) {
         unsigned char a = 0;
-        if (((GetAlpha)vt[15])(g_iba_mgr, (unsigned)i, &a) && a == 0)
-            ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)i, g_menu_saved ? g_menu_saved : 255);
+        if (((GetAlpha)vt[lm_slot(15)])(g_iba_mgr, (unsigned)i, &a) && a == 0)
+            ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, g_menu_saved ? g_menu_saved : 255);
     }
     unsigned long* dirty = (unsigned long*)g_iba_mgr + 1;
     if (*dirty != 1) *dirty = 1;
-    ((Commit)vt[18])(g_iba_mgr);
+    ((Commit)vt[lm_slot(18)])(g_iba_mgr);
     if (d == 1) ((End)dvt[9])(draw);
     if (*dirty == 1) {   /* not applied: at least menu and camera */
         LmgrShow f = lmgr_show_fn(); int cids[2] = {256, 28}; int rc = f ? f(cids, 2, 0) : -1;
@@ -1123,17 +1140,17 @@ static int menu_hide() {
         if (g_iba_mgr) {
             int i = menu_find_layer();
             unsigned long* vt = *(unsigned long**)g_iba_mgr;
-            if (i >= 0 && vt[14] == iba_a(0x08af0210UL) && vt[15] == iba_a(0x08af0278UL)) {
+            if (i >= 0 && vt[lm_slot(14)] == iba_a(0x08af0210UL) && vt[lm_slot(15)] == iba_a(0x08af0278UL)) {
                 typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
                 typedef void (*SetAlpha)(void*, unsigned, unsigned);
-                unsigned char a = 255; if (((GetAlpha)vt[15])(g_iba_mgr, (unsigned)i, &a)) g_menu_saved = a;
-                ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
+                unsigned char a = 255; if (((GetAlpha)vt[lm_slot(15)])(g_iba_mgr, (unsigned)i, &a)) g_menu_saved = a;
+                ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
                 if (g_cam_b && !g_cam_b->need_tuiv) {   /* committed now on B1107, or HmiMain's next update would replace our list */
                     typedef void* (*Draw)(); void* draw = ((Draw)iba_a(0x08ae34e4UL))();
                     typedef int (*Begin)(void*); typedef void (*End)(void*); typedef void (*Commit)(void*);
                     unsigned long* dvt = draw ? *(unsigned long**)draw : 0;
                     int d = dvt ? ((Begin)dvt[11])(draw) : 0;
-                    ((Commit)vt[18])(g_iba_mgr);
+                    ((Commit)vt[lm_slot(18)])(g_iba_mgr);
                     if (d == 1) ((End)dvt[9])(draw);
                 }
             }
@@ -1176,7 +1193,7 @@ static void menu_restore() {
     if (g_menu_idx >= 0 && g_iba_mgr) {
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
-        ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
+        ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
     }
     LmgrShow f = lmgr_show_fn();
     if (f) { int cids[1] = {256}; f(cids, 1, 0); }
@@ -1248,7 +1265,7 @@ static void l1_lost(const char* why) {
     else if (g_menu_idx >= 0 && g_iba_mgr) {
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
-        ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
+        ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
     }
     clog_val("L1: our list released, HmiMain's on screen; re-asserts", g_menu_reasserts);
     g_menu_reasserts = 0; g_menu_last = 0;
@@ -1329,7 +1346,7 @@ static void iba_do(void* app, int stopping) {
         typedef void* (*Manager)(void*); g_iba_mgr = ((Manager)vt[20])(draw);
         if (!g_iba_mgr) { g_iba.failed = 1; return; }
         vt = *(unsigned long**)g_iba_mgr;
-        if (vt[14] != iba_a(0x08af0210UL) || vt[15] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
+        if (vt[lm_slot(14)] != iba_a(0x08af0210UL) || vt[lm_slot(15)] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
         cam_arm();   /* always returns 1 (degrades with status note if checks fail); a start under a view waits for its end */
         g_iba.issue(op, 0, mono_ms());
         g_iba_layer = 1;
@@ -1359,8 +1376,8 @@ static void iba_do(void* app, int stopping) {
         g_iba.ack(op, h, 1); voice_media_released();
         return;
     }
-    if (op == CPL_OP_AUDIO) rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)h, CONN_ENT);
-    else if (op == CPL_OP_RELEASE) rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, CONN_ENT);
+    if (op == CPL_OP_AUDIO) rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), (unsigned short)h, CONN_ENT);
+    else if (op == CPL_OP_RELEASE) rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT);
     clog_media(op == CPL_OP_AUDIO ? "requested, rc" : "release requested, rc", rc);
     clog_val(kIbaNames[op], rc);
     /* A release that was not even sent stays unanswered: media_unanswered sends it again. */
@@ -1513,7 +1530,8 @@ static int g_auto_command = 0, g_auto_need_tick = 0, g_auto_abort = 0;
 /* The player's phase as of the last tick (under g_auto_mtx): the worker does not give up while it was playing. */
 static int g_auto_phase_seen = 0;
 /* Work for the HMI thread besides the player (posted by hmi_post()). */
-enum { JOB_CONNECT_AUTO = 1, JOB_VOICE = 2 /* only a tick: voice_tick() runs in every one */ };
+enum { JOB_CONNECT_AUTO = 1, JOB_VOICE = 2 /* only a tick: voice_tick() runs in every one */,
+       JOB_CIC_HOME = 4 /* MFL button mapped to cic_home: switch to CIC Main Menu on HMI thread */ };
 static int g_hmi_jobs = 0;
 static char g_auto_text[160];
 static AutoPlayer g_auto_player;
@@ -1607,8 +1625,8 @@ static int voice_issue(int st, int conn, long now) {
     if (!iba_before(tag)) return 0;
     unsigned h = iba_handle();
     typedef int (*Connection)(void*, unsigned short, unsigned short);
-    int rc = st == V_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, (unsigned short)conn)
-                         : ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)h, (unsigned short)conn);
+    int rc = st == V_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, (unsigned short)conn)
+                         : ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), (unsigned short)h, (unsigned short)conn);
     clog_val(tag, rc);
     if (!rc) return 0;
     g_v.st = st; g_v.handle = h; g_v.since = now;
@@ -1720,8 +1738,8 @@ static int prompt_issue(int st, long now) {
     if (!iba_before(tag)) return 0;
     unsigned h = iba_handle();
     typedef int (*Connection)(void*, unsigned short, unsigned short);
-    int rc = st == P_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, CONN_PROMPT)
-                         : ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)h, CONN_PROMPT);
+    int rc = st == P_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_PROMPT)
+                         : ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), (unsigned short)h, CONN_PROMPT);
     clog_val(tag, rc);
     if (!rc) return 0;
     g_p.st = st; g_p.handle = h; g_p.since = now;
@@ -1822,7 +1840,7 @@ struct NativeBackend {
         if (g_ent_stray && ent_listed() == 1) {   /* connected after all: a Build would change nothing, its input would stay */
             typedef int (*Connection)(void*, unsigned short, unsigned short);
             unsigned h = iba_handle();
-            if (iba_before("release a late 0x80")) clog_val("late 0x80 released, rc", ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, CONN_ENT));
+            if (iba_before("release a late 0x80")) clog_val("late 0x80 released, rc", ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT));
             message(CPL_MSG_SOURCE_LATE); return false;
         }
         g_ent_stray = 0;
@@ -1894,7 +1912,7 @@ static void media_unanswered(long now) {
         if (in == 1) { iba_event(CPL_OP_AUDIO, g_iba.handles[CPL_OP_AUDIO], 1); return; }
         unsigned h = iba_handle(); g_ent_stray = 1;
         if (iba_before("take back the media audio"))
-            clog_media("taken back, rc", ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, CONN_ENT));
+            clog_media("taken back, rc", ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT));
         if (iba_event(CPL_OP_AUDIO, g_iba.handles[CPL_OP_AUDIO], 0))
             g_iba_msg = CPL_MSG_SOURCE_NO_ANSWER;
     }
@@ -1914,7 +1932,7 @@ static void media_unanswered(long now) {
         unsigned h = iba_handle();
         if (!iba_before("release audio again")) return;
         g_iba.release_again(h, now);
-        clog_media("release requested, rc", ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, CONN_ENT));
+        clog_media("release requested, rc", ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT));
         return;
     }
     clog_media("release given up (the CIC does not confirm it); listed", media_listed());
@@ -1981,7 +1999,7 @@ static int ent_clear(void* app, long now) {
         unsigned h = iba_handle();
         hsct_log("0x80 listed before the start");
         if (!iba_before("release a 0x80 that is not ours")) return 0;
-        clog_val("0x80 already up: released first, rc", ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, CONN_ENT));
+        clog_val("0x80 already up: released first, rc", ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT));
         g_ent_clear_ms = now ? now : 1; return 1;
     }
     if ((unsigned long)(now - g_ent_clear_ms) <= 5000UL) return 1;
@@ -2027,6 +2045,7 @@ static void auto_tick(void* app) {
     int jobs = g_hmi_jobs; g_hmi_jobs = 0;
     pthread_mutex_unlock(g_auto_mtx);
     if (jobs & JOB_CONNECT_AUTO) do_connect(app, 1);
+    if ((jobs & JOB_CIC_HOME) && g_live_disp && !g_cam) tui_go_cic_home("mfl -> CIC Home");
     NativeBackend b(app); long now = mono_ms();
     /* The worker gave up waiting for this job, but it runs now: perform a normal close (hide, reap, release) with a
        worker again so cicaalive and audio are not left held. */
@@ -2608,11 +2627,11 @@ static void hmi_on_location(const char* text) {
  * writable data (no code is patched):
  *   CPxyControlElementsMFL::CSearchSwitch1   steering-wheel search keys
  *   CPxyCECenterStack::CPushButtonSkip       |<< >>| under the CD/DVD slot
- * The hook calls the original first (the CIC behaves exactly as before), then reads
- * the key state with the class getter: 1 / 2 = pressed, 0 = released, every state
- * arrives twice. Steering wheel: 1 = next, 2 = previous. Panel: 1 = previous, 2 = next.
- * While a CarPlay session runs the state goes to the phone as
- * airplay_button NEXT / PREVIOUS, down then up on release; duplicates are dropped.
+ * While CarPlay's audio (0x80) is the source the keys are CarPlay's alone: the hook decodes the message itself as
+ * HmiMain's handler does, without its listeners (key_quiet below), reads the key state with the class getter
+ * (1 / 2 = pressed, 0 = released, every state arrives twice; steering wheel: 1 = next, 2 = previous, panel: 1 =
+ * previous, 2 = next) and sends it to the phone as airplay_button NEXT / PREVIOUS, down then up on release;
+ * duplicates are dropped. On any other source HmiMain's handler runs and the phone gets nothing.
  * Safety: only with a known HmiMain profile, only if the vtable entry still holds
  * HmiMain's own handler and the first 12 bytes of the getter match; installed at a
  * Connect (never at create) and given back when the session ends and in destroy.
@@ -2633,8 +2652,64 @@ static KeyHook g_kh[2] = {
     {"_ZTVN17CPxyCECenterStack15CPushButtonSkipE", 0x08b935dcUL, 0x08b9358cUL, &key_hook_panel, 0, "KEY panel"},
 };
 static int g_keys_xlat = 0, g_key_held = 0;
+/* ---- a key proxy's message without HmiMain's listeners ----
+ * HmiMain's handler for a status message (byte msg+8 == 12) is valid(this, 0); decode(msg, this+124[, n]); valid(this,
+ * 1); notify(this+80, this); notify(this+112, this) (ptt_scan.h finds the three functions). The listeners behind the
+ * two notify calls are what reacts in the car (the cluster's list and its "AUX active" message, BMW's own players,
+ * BMW voice control). While CarPlay takes a key the hook calls valid / decode / valid itself and no notify, as
+ * mfl_btn_hook does for the voice and telephone keys. A press stays with whoever took it until its release, for each
+ * proxy instance (one message reaches several): a key BMW saw go down is BMW's until it comes up, and ours likewise. */
+struct QuietInst { const void* self; unsigned char bmw_down, own_down; };
+struct KeyQuiet { unsigned long valid, decode; int dec_n; QuietInst inst[4]; };
+static QuietInst* key_quiet_inst(KeyQuiet* q, const void* self) {
+    for (int i = 0; i < 4; ++i) if (q->inst[i].self == self) return &q->inst[i];
+    for (int i = 0; i < 4; ++i) if (!q->inst[i].self) { q->inst[i].self = self; return &q->inst[i]; }
+    return 0;                                              /* more instances than expected: HmiMain's */
+}
+/* This status message is ours to decode, given whether CarPlay would take the key now. */
+static int key_quiet_take(KeyQuiet* q, QuietInst* in, int take_now) {
+    if (!q->valid || !q->decode || !in || in->bmw_down) return 0;
+    return in->own_down || take_now;
+}
+/* What HmiMain's handler does but the notify calls: 1, or 0 when decode refuses the message (as the handler). */
+static int key_quiet_decode(const KeyQuiet* q, void* self, void* msg) {
+    typedef void (*Valid)(void*, int);
+    typedef int (*Decode3)(void*, void*, int);
+    typedef int (*Decode2)(void*, void*);
+    ((Valid)q->valid)(self, 0);
+    int ok = q->dec_n == PTT_DEC_2ARG ? ((Decode2)q->decode)(msg, (char*)self + 124)
+                                      : ((Decode3)q->decode)(msg, (char*)self + 124, q->dec_n);
+    if (!ok) return 0;
+    ((Valid)q->valid)(self, 1);
+    return 1;
+}
+static void key_quiet_note(QuietInst* in, int ours, int down) {
+    if (!in) return;
+    in->own_down = (unsigned char)(ours && down);
+    in->bmw_down = (unsigned char)(!ours && down);
+}
+static void key_quiet_reset(KeyQuiet* q) {
+    for (int i = 0; i < 4; ++i) { q->inst[i].self = 0; q->inst[i].bmw_down = 0; q->inst[i].own_down = 0; }
+}
+/* The functions of the handler at h (dec_n as in ptt_scan_dec); none found: valid = 0 and HmiMain's handler runs. */
+static void key_quiet_find(KeyQuiet* q, unsigned long h, int dec_n, const char* tag) {
+    PttFns f = {0, 0, 0};
+    int why = h ? ptt_scan_dec((const unsigned char*)h, PTT_SCAN_BYTES, h, &f, dec_n) : PTT_SCAN_NO_CALLS;
+    q->valid = 0; q->decode = 0; q->dec_n = dec_n; key_quiet_reset(q);
+    if (why == PTT_SCAN_OK) { q->valid = f.valid; q->decode = f.decode; }
+    char t[160]; unsigned n = put_str(t, 0, tag);
+    n = put_str(t, n, why == PTT_SCAN_OK ? ": CarPlay's while it is the source, valid " : ": HmiMain's handler always runs, scan");
+    if (why == PTT_SCAN_OK) { n = put_hex(t, n, f.valid); n = put_str(t, n, " decode "); n = put_hex(t, n, f.decode); }
+    else { n = put_str(t, n, " "); n = put_int(t, n, why); }
+    t[n] = 0; clog(t);
+}
+static KeyQuiet g_kq[2];
+/* CarPlay's audio is the source: 0x80 ours and not gone from the connection table. */
+static int cp_is_source() {
+    return g_cp_input && g_cp_busy && g_cp_busy() && media_held() && !g_ent_gone_ms;
+}
 static void key_forward(int v) {
-    if (!g_cp_input || !g_cp_busy || !g_cp_busy()) return;
+    if (!g_cp_input) return;
     int button = v == 1 ? AP_BUTTON_NEXT : v == 2 ? AP_BUTTON_PREVIOUS : -1;
     if (button < 0) {                                      /* released */
         if (v == 0 && g_key_held) { g_cp_input(CICPLAY_IN_BUTTON, g_key_held - 1, 0); g_key_held = 0; }
@@ -2645,264 +2720,440 @@ static void key_forward(int v) {
     g_cp_input(CICPLAY_IN_BUTTON, button, 1);
     g_key_held = button + 1;
 }
+/* ---------------- configurable button mappings (CPLSET/buttons.txt) ---------------- */
+static CplButtonConfig g_btn_cfg;
+static int g_btn_cfg_init = 0;
+static const CplButtonConfig* btn_cfg() {
+    if (!g_btn_cfg_init) { cpl_buttons_defaults(&g_btn_cfg); g_btn_cfg_init = 1; }
+    return &g_btn_cfg;
+}
+static void btn_cfg_on_err(void*, unsigned line_no, int err, const char* key, const char* val) {
+    char b[160]; unsigned n = put_str(b, 0, "[cpl.buttons.bad_line] line ");
+    n = put_int(b, n, (int)line_no); n = put_str(b, n, " err="); n = put_int(b, n, err);
+    n = put_str(b, n, " "); n = put_str(b, n, key ? key : "");
+    if (val && val[0]) { n = put_str(b, n, "="); n = put_str(b, n, val); }
+    b[n] = 0; clog(b);
+}
+static void buttons_load() {
+    cpl_buttons_defaults(&g_btn_cfg);
+    g_btn_cfg_init = 1;
+    int fd = open(CPL_BUTTONS_TXT, 0 /* O_RDONLY */, 0);
+    if (fd < 0) {
+        if (g_logs) clog("buttons: defaults (no " CPL_BUTTONS_TXT ")");
+        return;
+    }
+    static char buf[4096];
+    unsigned total = 0;
+    while (total + 1 < sizeof buf) {
+        int r = read(fd, buf + total, (unsigned)(sizeof buf - 1 - total));
+        if (r <= 0) break;
+        total += (unsigned)r;
+    }
+    close(fd);
+    buf[total] = 0;
+    CplButtonParseStats st;
+    cpl_buttons_parse(buf, total, &g_btn_cfg, &st, &btn_cfg_on_err, 0);
+    if (g_logs) {
+        char b[384]; unsigned n = put_str(b, 0, "buttons: loaded " CPL_BUTTONS_TXT " (applied=");
+        n = put_int(b, n, (int)st.applied); n = put_str(b, n, " err="); n = put_int(b, n, (int)st.errors);
+        n = put_str(b, n, ")"); b[n] = 0; clog(b);
+        n = put_str(b, 0, "buttons:");
+        for (int i = 0; i < CPL_BTN_COUNT && n + 28 < sizeof b; ++i) {
+            n = put_str(b, n, " "); n = put_str(b, n, cpl_button_name(i));
+            n = put_str(b, n, "="); n = put_str(b, n, cpl_action_name(g_btn_cfg.action[i]));
+        }
+        b[n] = 0; clog(b);
+    }
+    if (g_btn_cfg.action[CPL_BTN_MENU] != CPL_ACT_STOCK && !cpl_button_has_cic_home(&g_btn_cfg)) {
+        clog("[cpl.buttons.no_cic_home] menu remapped with no button set to cic_home (use OEM exit icon or BACK to leave)");
+    }
+}
+static int btn_action_hid(int act) {
+    switch (act) {
+    case CPL_ACT_SELECT: return AP_BUTTON_SELECT;
+    case CPL_ACT_HOME: return AP_BUTTON_HOME;
+    case CPL_ACT_BACK: return AP_BUTTON_BACK;
+    case CPL_ACT_SIRI: return AP_BUTTON_SIRI;
+    case CPL_ACT_PLAY_PAUSE: return AP_BUTTON_PLAY_PAUSE;
+    case CPL_ACT_PLAY: return AP_BUTTON_PLAY;
+    case CPL_ACT_PAUSE: return AP_BUTTON_PAUSE;
+    case CPL_ACT_NEXT: return AP_BUTTON_NEXT;
+    case CPL_ACT_PREV: return AP_BUTTON_PREVIOUS;
+    case CPL_ACT_CALL_ACCEPT: return AP_BUTTON_CALL_ACCEPT;
+    case CPL_ACT_CALL_END: return AP_BUTTON_CALL_END;
+    case CPL_ACT_MUTE: return AP_BUTTON_MUTE;
+    default: return -1;
+    }
+}
+static int btn_action_ui(int act) {
+    switch (act) {
+    case CPL_ACT_MAPS: return CPL_UI_MAPS;
+    case CPL_ACT_NOW_PLAYING: return CPL_UI_NOW_PLAYING;
+    case CPL_ACT_PHONE: return CPL_UI_PHONE;
+    case CPL_ACT_MUSIC: return CPL_UI_MUSIC;
+    default: return -1;
+    }
+}
+static void voice_ptt_kick() {
+    /* 0x31 from the press on (voice_ptt_wanted); the executor worker may be idle (picture hidden): wake it.
+       On the HMI thread (where the executor's jobs run) issue the 0x31 request immediately from the key handler
+       rather than waiting in the executor queue, which can be delayed by seconds under heavy SH4 load and cause
+       the CIC to grant 0x31 after Siri has already closed the mic. Skip if inside auto_tick (avoid nested dispatch)
+       or off the HMI thread (iba_before). */
+    long now = mono_ms(); g_v_ptt_at = now ? now : 1;
+    static int told_thread = 0;
+    int here = g_iba_tid != -1 && pthread_self() == g_iba_tid && !g_in_auto_tick;
+    if (!told_thread) {
+        told_thread = 1;
+        clog_val(here ? "voice key: on the HMI thread, 0x31 is asked from the key handler; thread"
+                      : "voice key: not on the HMI thread (or before its first job), 0x31 goes through the executor; thread",
+                 (int)pthread_self());
+    }
+    if (here) voice_tick(g_app, now);
+    if (!hmi_post(JOB_VOICE)) clog("voice: Siri key, executor not woken (0x31 waits for the phone's mic)");
+}
+static void clog_btn_action(const char* src, const char* act_name, const char* edge, int rc) {
+    if (!g_logs) return;
+    char b[128]; unsigned n = 0;
+    if (rc != 0) n = put_str(b, n, "[cpl.buttons.drop] ");
+    n = put_str(b, n, "KEY "); n = put_str(b, n, src); n = put_str(b, n, " -> ");
+    n = put_str(b, n, act_name);
+    if (edge && edge[0]) { n = put_str(b, n, " "); n = put_str(b, n, edge); }
+    if (rc != 0) { n = put_str(b, n, " not taken, rc="); n = put_int(b, n, rc); }
+    b[n] = 0; clog(b);
+}
+
 static int key_hook(int which, void* self, void* msg) {
-    int rc = ((MsgHandler)g_kh[which].orig)(self, msg);   /* CIC first, unchanged */
+    KeyQuiet* q = &g_kq[which];
+    int on = btn_cfg()->action[which == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP] == CPL_ACT_SKIP;
+    QuietInst* in = on && *((const unsigned char*)msg + 8) == 12 ? key_quiet_inst(q, self) : 0;
+    int ours = key_quiet_take(q, in, cp_is_source());
+    int rc = ours ? key_quiet_decode(q, self, msg) : ((MsgHandler)g_kh[which].orig)(self, msg);
+    if (!on || (ours && !rc)) return rc;
     int v = -1;
     ((KeyGetter)g_kh[which].getter)(self, &v);
-    clog_val(g_kh[which].tag, v);
+    key_quiet_note(in, ours, v == 1 || v == 2);
+    if (g_logs) {
+        char t[64]; unsigned n = put_str(t, 0, g_kh[which].tag); n = put_str(t, n, ours ? " (CarPlay's)" : " (BMW's)");
+        t[n] = 0; clog_val(t, v);
+    }
     if (which == 1 && (v == 1 || v == 2)) v = 3 - v;      /* panel: 1 = previous, 2 = next */
-    key_forward(v);
+    if (ours) key_forward(v);
+    else if (v == 0 && g_key_held) key_forward(0);         /* a press we sent is let go however it ends */
     return rc;
 }
 static int key_hook_mfl(void* self, void* msg) { return key_hook(0, self, msg); }
 static int key_hook_panel(void* self, void* msg) { return key_hook(1, self, msg); }
 
-/* ---- steering-wheel voice key (PTT) -> Siri ---- */
-/* HALLAZGOS.md section 7: proxy CPxyControlElementsMFL::CPTTButton1, handler in the
- * same vtable entry as the skip keys (symbol + 32). Its original must not run while
- * CarPlay takes the key: it starts BMW voice control. For a status message
- * (byte msg+8 == 12) the hook does what the handler does, valid(this,0) ->
- * decode(msg, this+124, 3) -> valid(this,1), without the listener notifications
- * (notify(this+80,this), notify(this+112,this)); this+124: 1 pressed, 0 released.
- * Each press reaches 3 instances: only the first change is sent.
- * CarPlay takes the key while a session runs and (the picture is on screen, or 0x31
- * is ours: a call or Siri going on with the picture hidden, where BMW voice control
- * would ask for 0x31 too), and not when the press went to BMW voice control (its
- * release goes there too). Otherwise the original runs: BMW voice control as before.
- * No addresses per build: the handler is the vtable's entry 8 (vtable found by dlsym),
- * and valid, decode and notify are read out of the handler's own code by ptt_scan()
- * (ptt_scan.h), which needs the calls above with exactly those arguments. So any
- * HmiMain build with this handler gets the hook, without an HmiMain profile; one whose
- * handler differs gets none. Read the same way by hand in B1009-500-1019C and
- * B1107-501-1121A. Return values as in those handlers: 0 when
- * decode fails (valid(this,1) is then not called), 1 for a status message decoded. */
-struct PttFnsAt { unsigned long handler; PttFns f; };
-static const char kPttVtable[] = "_ZTVN22CPxyControlElementsMFL11CPTTButton1E";
-static PttFnsAt g_ptt_fns;
-static const PttFnsAt* volatile g_ptt_b = 0;   /* set once the hook was checked; kept after restore */
-static unsigned long* g_ptt_slot = 0;
-static int g_ptt_down = 0;                     /* a press we sent to the phone as Siri */
-static int g_ptt_cic = 0;                      /* last value the original handler decoded (BMW voice) */
-static void ptt_send(int down) {
-    g_ptt_down = down;
-    clog(down ? "KEY ptt -> Siri down" : "KEY ptt -> Siri up");
-    if (g_cp_input) g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_SIRI, down);
+/* ---- steering wheel with a scroll wheel: mfl_wheel (turn, default skip), mfl_wheel_press (push, default play_pause) ---- */
+/* mfl_roller.h: the proxies, their values and the checks. F-series wheels have it in place of the search keys. While 0x80
+ * (AUX IN) is the source the cluster says "AUX active. Steer. wheel switch controls inactive!", as with any AUX source,
+ * but the head unit still gets its messages. Down is next, as in a track list.
+ * Turn (mfl_wheel=skip): one next / previous a flick, while 0x80 is ours and listed, no Siri or call sound is on, and
+ * no skip key is held. Push (mfl_wheel_press): a short push is a tap of its action on the release; a media action
+ * (play_pause, play, pause, next, prev) is gated as the turn is, any other as on the other steering-wheel buttons
+ * (mfl_btn_take). While that gate is open the wheel is CarPlay's alone: the message is decoded without HmiMain's
+ * listeners (key_quiet_*), so the cluster does not react; a long push then does nothing. Otherwise HmiMain's handler
+ * runs and the phone gets nothing. stock: that half is not hooked. No addresses per build: the handler is the vtable's
+ * entry 8 (dlsym), and it and its getter must be the code mfl_roller.h describes, or there is no hook; if ptt_scan
+ * does not find its functions, HmiMain's handler always runs first (and the phone still gets the wheel). */
+static const char* const kRollerVtable[2] = {"_ZTVN22CPxyControlElementsMFL12CRotaryStepsE",
+                                             "_ZTVN22CPxyControlElementsMFL12CRotaryPressE"};
+static unsigned long* g_rol_slot[2] = {0, 0};
+static unsigned long g_rol_orig[2] = {0, 0};       /* kept after restore: a call may still be on its way */
+static Roller g_rol;                               /* .bss */
+static KeyQuiet g_rol_q[2];
+static int g_rol_logged = 0;
+static int roller_source_ok() {
+    return g_cp_input && g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE &&
+           !g_key_held;
 }
-static int ptt_take() {
-    if (!voice_lib() || !g_cp_input || g_ptt_cic) return 0;
-    if (g_ptt_down) return 1;
-    return voice_session() && (g_live_disp || g_v.st != V_IDLE);
+static int roller_push_ok();          /* below, beside the other steering-wheel buttons */
+static void roller_push_send();
+static int roller_hook(int push, void* self, void* msg) {
+    int op = *((const unsigned char*)msg + 8);             /* before the handler: 12 is a status message */
+    int ok = push ? roller_push_ok() : roller_source_ok();
+    QuietInst* in = op == 12 ? key_quiet_inst(&g_rol_q[push], self) : 0;
+    int ours = key_quiet_take(&g_rol_q[push], in, ok);
+    int rc = ours ? key_quiet_decode(&g_rol_q[push], self, msg) : ((MsgHandler)g_rol_orig[push])(self, msg);
+    if (op != 12 || rc != 1) return rc;
+    const char* val = (const char*)self + 124;
+    int raw = push ? *(const int*)val : (int)*(const unsigned char*)val;
+    if (push) key_quiet_note(in, ours, raw == 1);
+    if (g_rol_q[push].valid) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
+    unsigned long now = (unsigned long)mono_ms();
+    int act = push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
+    if (g_logs && g_rol_logged < 400) {
+        char t[128]; unsigned n = put_str(t, 0, push ? "KEY roller push=" : "KEY roller turn="); n = put_int(t, n, raw);
+        n = put_str(t, n, " proxy="); n = put_hex(t, n, (unsigned long)self);
+        n = put_str(t, n, act == ROLLER_NEXT ? " next" : act == ROLLER_PREVIOUS ? " previous"
+                        : act == ROLLER_SHORT_PUSH ? " short push" : " -");
+        n = put_str(t, n, ours ? " (CarPlay's)" : ok ? " (BMW's too)" : " (BMW's)"); t[n] = 0; clog(t);
+        ++g_rol_logged;
+    }
+    if (!act || !ok) return rc;
+    if (push) { roller_push_send(); return rc; }
+    int b = act == ROLLER_NEXT ? AP_BUTTON_NEXT : AP_BUTTON_PREVIOUS;
+    if (g_cp_input(CICPLAY_IN_BUTTON, b, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, b, 0);
+    return rc;
 }
-static int ptt_hook(void* self, void* msg) {
-    const PttFnsAt* b = g_ptt_b;
-    int status = *((const unsigned char*)msg + 8) == 12;
-    if (!status || !ptt_take()) {
-        int rc = ((MsgHandler)b->handler)(self, msg);
-        if (status) {
-            int v = *((const unsigned char*)self + 124);
-            if (v != g_ptt_cic) { g_ptt_cic = v; clog_val("KEY ptt (BMW voice control)", v); }
+static int roller_hook_turn(void* self, void* msg) { return roller_hook(0, self, msg); }
+static int roller_hook_push(void* self, void* msg) { return roller_hook(1, self, msg); }
+static void roller_install(void* self) {
+    for (int k = 0; k < 2; ++k) {
+        if (g_rol_slot[k]) continue;
+        if (btn_cfg()->action[k ? CPL_BTN_MFL_WHEEL_PRESS : CPL_BTN_MFL_WHEEL] == CPL_ACT_STOCK) {
+            clog(k ? "roller push hook disabled by config (stock)" : "roller turn hook disabled by config (stock)");
+            continue;
         }
-        return rc;
-    }
-    typedef void (*Valid)(void*, int);
-    typedef int (*Decode)(void*, void*, int);
-    ((Valid)b->f.valid)(self, 0);
-    if (!((Decode)b->f.decode)(msg, (char*)self + 124, 3)) return 0;   /* as the original */
-    ((Valid)b->f.valid)(self, 1);
-    int v = *((const unsigned char*)self + 124);
-    if (v == 1 && !g_ptt_down) {
-        ptt_send(1);
-        /* 0x31 from the press on (voice_ptt_wanted); the executor worker may be idle (picture hidden): wake it */
-        long now = mono_ms(); g_v_ptt_at = now ? now : 1;
-        /* On the HMI thread (where the executor's jobs run) issue the 0x31 request immediately from the key handler
-           rather than waiting in the executor queue, which can be delayed by seconds under heavy SH4 load and cause
-           the CIC to grant 0x31 after Siri has already closed the mic. Skip if inside auto_tick (avoid nested dispatch)
-           or off the HMI thread (iba_before). */
-        static int told_thread = 0;
-        int here = g_iba_tid != -1 && pthread_self() == g_iba_tid && !g_in_auto_tick;
-        if (!told_thread) {
-            told_thread = 1;
-            clog_val(here ? "voice key: on the HMI thread, 0x31 is asked from the key handler; thread"
-                          : "voice key: not on the HMI thread (or before its first job), 0x31 goes through the executor; thread",
-                     (int)pthread_self());
+        unsigned long* vt = self ? (unsigned long*)dlsym(self, kRollerVtable[k]) : 0;
+        unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes */
+        unsigned long h = slot ? *slot : 0;
+        int ok = h >= 0x08040000UL + ROLLER_GETTER_BYTES && h < 0x0a000000UL && !(h & 1) &&
+                 roller_code_ok((const unsigned short*)h, k);
+        if (ok) {
+            key_quiet_find(&g_rol_q[k], h, k ? 3 : PTT_DEC_2ARG, k ? "roller push" : "roller turn");
+            g_rol_orig[k] = h; g_rol_slot[k] = slot;
+            *slot = (unsigned long)(k ? &roller_hook_push : &roller_hook_turn);   /* one aligned store */
         }
-        if (here) voice_tick(g_app, now);
-        if (!hmi_post(JOB_VOICE)) clog("voice: Siri key, executor not woken (0x31 waits for the phone's mic)");
+        clog_val(k ? "roller push hook" : "roller turn hook", ok ? 1 : (int)h);
     }
-    else if (v == 0 && g_ptt_down) ptt_send(0);
-    else if (v != 0 && v != 1) clog_val("KEY ptt value", v);
-    return 1;
+    g_rol_logged = 0;
 }
-static void ptt_install(void* self) {
-    if (g_ptt_slot) return;
-    if (!voice_lib()) { clog("ptt: libcicplay without voice -> no hook"); return; }
-    unsigned long* vt = self ? (unsigned long*)dlsym(self, kPttVtable) : 0;
-    unsigned long* slot = vt ? vt + 8 : 0;                 /* vtable symbol + 32 bytes */
-    unsigned long h = slot ? *slot : 0;
-    char t[160]; unsigned n;
-    /* HmiMain's code (another plugin's hook in the entry, or none: no hook from us) */
-    if (h < 0x08000000UL || h >= 0x0a000000UL || (h & 1)) {
-        n = put_str(t, 0, "ptt: no hook (BMW voice control unchanged): vtable "); n = put_hex(t, n, (unsigned long)vt);
-        n = put_str(t, n, " entry "); n = put_hex(t, n, h); t[n] = 0; clog(t);
-        return;
+static void roller_restore() {
+    for (int k = 0; k < 2; ++k) {
+        if (!g_rol_slot[k]) continue;
+        if (*g_rol_slot[k] == (unsigned long)(k ? &roller_hook_push : &roller_hook_turn)) *g_rol_slot[k] = g_rol_orig[k];
+        g_rol_slot[k] = 0;
+        key_quiet_reset(&g_rol_q[k]);
     }
-    PttFns f = {0, 0, 0};
-    int why = ptt_scan((const unsigned char*)h, PTT_SCAN_BYTES, h, &f);
-    if (why != PTT_SCAN_OK) {
-        n = put_str(t, 0, "ptt: handler not recognised, no hook (BMW voice control unchanged): handler ");
-        n = put_hex(t, n, h); n = put_str(t, n, " why "); n = put_int(t, n, why); t[n] = 0; clog(t);
-        if (g_logs) {                                      /* the handler's first 64 bytes, to look at */
-            const unsigned long* c = (const unsigned long*)h;
-            n = put_str(t, 0, "ptt handler:");
-            for (unsigned i = 0; i < 16; ++i) { t[n++] = ' '; n = put_hex(t, n, c[i]); }
-            t[n] = 0; clog(t);
-        }
-        return;
-    }
-    /* field by field: a 12-byte struct copy is __movstrSI12_i4, an sfunc that would bind to HmiMain's PLT stub */
-    g_ptt_fns.handler = h; g_ptt_fns.f.valid = f.valid; g_ptt_fns.f.decode = f.decode; g_ptt_fns.f.notify = f.notify;
-    g_ptt_b = &g_ptt_fns; g_ptt_slot = slot; *slot = (unsigned long)&ptt_hook;   /* one aligned store */
-    n = put_str(t, 0, "ptt hook installed (voice key -> Siri while CarPlay is shown): handler "); n = put_hex(t, n, h);
-    n = put_str(t, n, " valid "); n = put_hex(t, n, f.valid); n = put_str(t, n, " decode "); n = put_hex(t, n, f.decode);
-    n = put_str(t, n, " notify "); n = put_hex(t, n, f.notify); t[n] = 0; clog(t);
-}
-static void ptt_restore() {
-    if (g_ptt_slot) {
-        if (*g_ptt_slot == (unsigned long)&ptt_hook) *g_ptt_slot = g_ptt_b->handler;
-        g_ptt_slot = 0;
-    }
-    if (g_ptt_down) ptt_send(0);
-    g_ptt_cic = 0;
+    g_rol.down = 0;
 }
 
-/* ---- steering-wheel telephone button -> CarPlay Phone / Call Accept / Call End ---- */
-/* Same proxy shape as CPTTButton1 (ptt_scan.h, no build table):
- *   _ZTVN22CPxyControlElementsMFL16CTelephoneButtonE, vtable entry 8 (+0x20).
- * Verified statically on B1009-500-1019C, B1107-501-1121A, 9283417A, and B1107-501-1123S (F30 Rev 76617).
- * Behaviour while a CarPlay session runs (short press):
- *   - Active CarPlay call (CPL_CALL_ACTIVE, even if CarPlay video is hidden or camera/PDC
- *     is shown): sends AP_BUTTON_CALL_END (Drop, 0x26) down/up.
- *   - Incoming CarPlay call ringing (CPL_CALL_RINGING, even if hidden or camera/PDC):
- *     sends AP_BUTTON_CALL_ACCEPT (Hook Switch, 0x20) down/up.
- *   - Idle while CarPlay is shown (g_live_disp && !g_cam): opens CarPlay Phone
- *     (CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE -> "mobilephone:").
- *   - Outside CarPlay and idle (or a release whose press began in BMW phone): passes
- *     straight through to HmiMain's original handler so BMW phone works unchanged. */
-enum { TEL_NONE = 0, TEL_UI = 1, TEL_ACCEPT = 2, TEL_END = 3 };
+/* ---- steering-wheel single-button hooks (CPTTButton1 + CTelephoneButton) ----
+ * Both proxies share the same SH4 handler layout (ptt_scan.h, no build table):
+ *   valid(this,0) -> decode(msg, this+124, 3) -> valid(this,1) -> notify(this+80, this) -> notify(this+112, this)
+ * Defaults:
+ *   - mfl_voice (CPTTButton1): siri (while CarPlay is shown or voice 0x31 is active; BMW voice otherwise)
+ *   - mfl_tel (CTelephoneButton): call (answer/end active CarPlay call even when hidden/camera,
+ *     open CarPlay Phone when idle while CarPlay is shown; BMW phone otherwise)
+ * Any single-button action from CPLSET/buttons.txt can be assigned to either button (or stock to disable). */
+struct PttFnsAt { unsigned long handler; PttFns f; };
+struct MflBtnState {
+    PttFnsAt fns;
+    const PttFnsAt* volatile b;
+    unsigned long* slot;
+    int swallowed;       /* press consumed by CarPlay (also consume release) */
+    int held_btn_p1;     /* AP_BUTTON_* + 1 sent down, 0 = none */
+    int cic_home_armed;  /* fire CIC Home on release */
+    int cic_down;        /* last value the original handler decoded (stock CIC) */
+};
+static const char kPttVtable[] = "_ZTVN22CPxyControlElementsMFL11CPTTButton1E";
 static const char kTelVtable[] = "_ZTVN22CPxyControlElementsMFL16CTelephoneButtonE";
-static PttFnsAt g_tel_fns;
-static const PttFnsAt* volatile g_tel_b = 0;
-static unsigned long* g_tel_slot = 0;
-static int g_tel_down = TEL_NONE;              /* active CarPlay action from press until release */
-static int g_tel_cic = 0;                      /* last value the original handler decoded (BMW phone) */
+static MflBtnState g_ptt;
+static MflBtnState g_tel;
 static int tel_call_state() { return g_cp_call_state ? g_cp_call_state() : CPL_CALL_IDLE; }
-static int tel_take() {
-    if (!g_cp_input || !g_cp_busy || !g_cp_busy() || g_tel_cic) return 0;
-    if (g_tel_down) return 1;
-    if (tel_call_state() != CPL_CALL_IDLE) return 1;
-    return g_live_disp && !g_cam;
-}
-static void tel_release_held(const char* why) {
-    int was = g_tel_down;
-    g_tel_down = TEL_NONE;
-    if (was != TEL_ACCEPT && was != TEL_END) return;
-    int btn = was == TEL_ACCEPT ? AP_BUTTON_CALL_ACCEPT : AP_BUTTON_CALL_END;
-    int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, btn, 0) : -1;
-    if (g_logs) {
-        char b[112]; unsigned n = put_str(b, 0, was == TEL_ACCEPT ? "KEY tel_mfl -> CarPlay Call Accept up ("
-                                                                  : "KEY tel_mfl -> CarPlay Call End up (");
-        n = put_str(b, n, why); n = put_str(b, n, "), rc"); b[n] = 0; clog_val(b, rc);
-    }
-}
-static int tel_hook(void* self, void* msg) {
-    const PttFnsAt* b = g_tel_b;
-    int status = *((const unsigned char*)msg + 8) == 12;
-    if (!status || !tel_take()) {
-        int rc = ((MsgHandler)b->handler)(self, msg);
-        if (status) {
-            int v = *((const unsigned char*)self + 124);
-            if (v != g_tel_cic) { g_tel_cic = v; clog_val("KEY tel_mfl (BMW phone)", v); }
-        }
-        return rc;
-    }
-    typedef void (*Valid)(void*, int);
-    typedef int (*Decode)(void*, void*, int);
-    ((Valid)b->f.valid)(self, 0);
-    if (!((Decode)b->f.decode)(msg, (char*)self + 124, 3)) return 0;   /* as the original */
-    ((Valid)b->f.valid)(self, 1);
-    int v = *((const unsigned char*)self + 124);
-    if (v == 1 && !g_tel_down) {
-        int cs = tel_call_state();
-        if (cs == CPL_CALL_ACTIVE) {
-            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_END, 1);
-            if (rc == 0) { g_tel_down = TEL_END; clog("KEY tel_mfl -> CarPlay Call End down"); }
-            else { g_tel_down = TEL_UI; clog_val("[cpl.tel.drop] KEY tel_mfl Call End down not taken, rc", rc); }
-        } else if (cs == CPL_CALL_RINGING) {
-            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_ACCEPT, 1);
-            if (rc == 0) { g_tel_down = TEL_ACCEPT; clog("KEY tel_mfl -> CarPlay Call Accept down"); }
-            else { g_tel_down = TEL_UI; clog_val("[cpl.tel.drop] KEY tel_mfl Call Accept down not taken, rc", rc); }
-        } else {
-            g_tel_down = TEL_UI;
-            int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
-            if (rc == 0) clog("KEY tel_mfl -> CarPlay Phone");
-            else clog_val("[cpl.tel.drop] KEY tel_mfl Phone not taken, rc", rc);
-        }
-    } else if (v == 0 && g_tel_down) {
-        tel_release_held("key up");
-    } else if (v != 0 && v != 1) {
-        clog_val("KEY tel_mfl value", v);
-    }
-    return 1;
-}
 static int tui_code_ptr(unsigned long a) {
 #ifdef __SH__
     if (a & 1UL) return 0;
 #endif
     return a >= 0x08000000UL && a < 0x0a000000UL;
 }
-static void tel_install(void* self) {
-    if (g_tel_slot) return;
-    unsigned long* vt = self ? (unsigned long*)dlsym(self, kTelVtable) : 0;
+static int g_tk_appmgr_ready();
+/* Whether CarPlay takes a steering-wheel button set to act now. */
+static int btn_act_ready(int act) {
+    if (act == CPL_ACT_STOCK) return 0;
+    if (act == CPL_ACT_CIC_HOME) return g_tk_appmgr_ready() && g_live_disp && !g_cam;
+    if (!g_cp_input) return 0;
+    if (act == CPL_ACT_SIRI) return voice_lib() && voice_session() && (g_live_disp || g_v.st != V_IDLE);
+    if (!g_cp_busy || !g_cp_busy()) return 0;
+    if (act == CPL_ACT_CALL) return tel_call_state() != CPL_CALL_IDLE || (g_live_disp && !g_cam);
+    if (act == CPL_ACT_CALL_ONLY) return tel_call_state() != CPL_CALL_IDLE;
+    if (act == CPL_ACT_CALL_ACCEPT || act == CPL_ACT_CALL_END || act == CPL_ACT_MUTE)
+        return tel_call_state() != CPL_CALL_IDLE || (g_live_disp && !g_cam);
+    if (act == CPL_ACT_PLAY_PAUSE || act == CPL_ACT_PLAY || act == CPL_ACT_PAUSE ||
+        act == CPL_ACT_NEXT || act == CPL_ACT_PREV)
+        return 1;
+    return g_live_disp && !g_cam;
+}
+static int mfl_btn_take(const MflBtnState* st, int btn_id) {
+    int act = (int)btn_cfg()->action[btn_id];
+    if (act == CPL_ACT_STOCK || st->cic_down) return 0;
+    if (st->swallowed) return 1;
+    return btn_act_ready(act);
+}
+static void mfl_btn_release_held(MflBtnState* st, const char* tag, const char* why) {
+    int held = st->held_btn_p1;
+    st->swallowed = 0;
+    st->held_btn_p1 = 0;
+    st->cic_home_armed = 0;
+    if (!held) return;
+    int btn = held - 1;
+    int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, btn, 0) : -1;
+    if (g_logs) {
+        char b[128]; unsigned n = put_str(b, 0, "KEY "); n = put_str(b, n, tag);
+        n = put_str(b, n, " -> btn "); n = put_int(b, n, btn); n = put_str(b, n, " up (");
+        n = put_str(b, n, why); n = put_str(b, n, "), rc"); b[n] = 0; clog_val(b, rc);
+    }
+}
+static void mfl_btn_press(MflBtnState* st, int btn_id, const char* tag) {
+    int act = (int)btn_cfg()->action[btn_id];
+    st->swallowed = 1;
+    if (act == CPL_ACT_CIC_HOME) {
+        st->cic_home_armed = 1;
+        clog_btn_action(tag, "cic_home", "down (on release)", 0);
+        return;
+    }
+    if (act == CPL_ACT_CALL || act == CPL_ACT_CALL_ONLY) {
+        int cs = tel_call_state();
+        if (cs == CPL_CALL_ACTIVE) {
+            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_END, 1);
+            if (rc == 0) st->held_btn_p1 = AP_BUTTON_CALL_END + 1;
+            clog_btn_action(tag, "call_end", "down", rc);
+        } else if (cs == CPL_CALL_RINGING) {
+            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_ACCEPT, 1);
+            if (rc == 0) st->held_btn_p1 = AP_BUTTON_CALL_ACCEPT + 1;
+            clog_btn_action(tag, "call_accept", "down", rc);
+        } else if (act == CPL_ACT_CALL) {
+            int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
+            clog_btn_action(tag, "phone", "", rc);
+        }
+        return;
+    }
+    int ui_id = btn_action_ui(act);
+    if (ui_id >= 0) {
+        int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, ui_id, 0);
+        clog_btn_action(tag, cpl_action_name(act), "", rc);
+        return;
+    }
+    int hid = btn_action_hid(act);
+    if (hid >= 0) {
+        int rc = g_cp_input(CICPLAY_IN_BUTTON, hid, 1);
+        if (rc == 0) {
+            st->held_btn_p1 = hid + 1;
+            if (hid == AP_BUTTON_SIRI) voice_ptt_kick();
+        }
+        clog_btn_action(tag, cpl_action_name(act), "down", rc);
+    }
+}
+static void mfl_btn_up(MflBtnState* st, const char* tag) {
+    int do_cic_home = st->cic_home_armed;
+    mfl_btn_release_held(st, tag, "key up");
+    if (do_cic_home) {
+        int here = g_iba_tid != -1 && pthread_self() == g_iba_tid && !g_in_auto_tick;
+        if (here) tui_go_cic_home("mfl -> CIC Home");
+        else if (!hmi_post(JOB_CIC_HOME)) clog("[cpl.buttons.drop] mfl cic_home: executor not woken");
+    }
+}
+static int mfl_btn_hook(MflBtnState* st, int btn_id, const char* tag, const char* cic_tag, void* self, void* msg) {
+    const PttFnsAt* b = st->b;
+    int status = *((const unsigned char*)msg + 8) == 12;
+    if (!status || !mfl_btn_take(st, btn_id)) {
+        int rc = ((MsgHandler)b->handler)(self, msg);
+        if (status) {
+            int v = *((const unsigned char*)self + 124);
+            if (v != st->cic_down) { st->cic_down = v; clog_val(cic_tag, v); }
+        }
+        return rc;
+    }
+    typedef void (*Valid)(void*, int);
+    typedef int (*Decode)(void*, void*, int);
+    ((Valid)b->f.valid)(self, 0);
+    if (!((Decode)b->f.decode)(msg, (char*)self + 124, 3)) return 0;   /* as the original */
+    ((Valid)b->f.valid)(self, 1);
+    int v = *((const unsigned char*)self + 124);
+    if (v == 1 && !st->swallowed) {
+        mfl_btn_press(st, btn_id, tag);
+    } else if (v == 0 && st->swallowed) {
+        mfl_btn_up(st, tag);
+    } else if (v != 0 && v != 1) {
+        clog_val(tag, v);
+    }
+    return 1;
+}
+static int ptt_hook(void* self, void* msg) {
+    return mfl_btn_hook(&g_ptt, CPL_BTN_MFL_VOICE, "ptt", "KEY ptt (BMW voice control)", self, msg);
+}
+static int tel_hook(void* self, void* msg) {
+    return mfl_btn_hook(&g_tel, CPL_BTN_MFL_TEL, "tel_mfl", "KEY tel_mfl (BMW phone)", self, msg);
+}
+static void mfl_btn_install(MflBtnState* st, int btn_id, const char* vtable_sym, MsgHandler hook_fn,
+                            void* self, const char* name, const char* no_vt_code, const char* bad_h_code) {
+    if (st->slot) return;
+    int act = (int)btn_cfg()->action[btn_id];
+    char t[192]; unsigned n;
+    if (act == CPL_ACT_STOCK) {
+        n = put_str(t, 0, name); n = put_str(t, n, " hook disabled by config (stock)"); t[n] = 0; clog(t);
+        return;
+    }
+    if (act == CPL_ACT_SIRI && !voice_lib()) {
+        n = put_str(t, 0, name); n = put_str(t, n, ": libcicplay without voice -> no hook"); t[n] = 0; clog(t);
+        return;
+    }
+    unsigned long* vt = self ? (unsigned long*)dlsym(self, vtable_sym) : 0;
     unsigned long* slot = vt ? vt + 8 : 0;                 /* vtable symbol + 32 bytes */
     unsigned long h = slot ? *slot : 0;
-    char t[160]; unsigned n;
     if (!tui_code_ptr(h)) {
-        n = put_str(t, 0, "[cpl.tel.no_vtable] tel hook disabled (BMW phone unchanged): vtable ");
-        n = put_hex(t, n, (unsigned long)vt); n = put_str(t, n, " entry "); n = put_hex(t, n, h);
-        t[n] = 0; clog(t);
+        n = put_str(t, 0, no_vt_code); n = put_str(t, n, " "); n = put_str(t, n, name);
+        n = put_str(t, n, " hook disabled: vtable "); n = put_hex(t, n, (unsigned long)vt);
+        n = put_str(t, n, " entry "); n = put_hex(t, n, h); t[n] = 0; clog(t);
         return;
     }
     PttFns f = {0, 0, 0};
     int why = ptt_scan((const unsigned char*)h, PTT_SCAN_BYTES, h, &f);
     if (why != PTT_SCAN_OK) {
-        n = put_str(t, 0, "[cpl.tel.bad_handler] tel hook disabled (BMW phone unchanged): handler ");
-        n = put_hex(t, n, h); n = put_str(t, n, " why "); n = put_int(t, n, why); t[n] = 0; clog(t);
+        n = put_str(t, 0, bad_h_code); n = put_str(t, n, " "); n = put_str(t, n, name);
+        n = put_str(t, n, " hook disabled: handler "); n = put_hex(t, n, h);
+        n = put_str(t, n, " why "); n = put_int(t, n, why); t[n] = 0; clog(t);
         if (g_logs) {
             const unsigned long* c = (const unsigned long*)h;
-            n = put_str(t, 0, "tel handler:");
+            n = put_str(t, 0, name); n = put_str(t, n, " handler:");
             for (unsigned i = 0; i < 16; ++i) { t[n++] = ' '; n = put_hex(t, n, c[i]); }
             t[n] = 0; clog(t);
         }
         return;
     }
     /* field by field: avoid 12-byte struct copy sfunc (__movstrSI12_i4) on SH4 */
-    g_tel_fns.handler = h; g_tel_fns.f.valid = f.valid; g_tel_fns.f.decode = f.decode; g_tel_fns.f.notify = f.notify;
-    g_tel_b = &g_tel_fns; g_tel_slot = slot; *slot = (unsigned long)&tel_hook;   /* one aligned store */
-    n = put_str(t, 0, "tel hook installed (steering-wheel phone -> CarPlay): handler "); n = put_hex(t, n, h);
+    st->fns.handler = h; st->fns.f.valid = f.valid; st->fns.f.decode = f.decode; st->fns.f.notify = f.notify;
+    st->b = &st->fns; st->slot = slot; *slot = (unsigned long)hook_fn;   /* one aligned store */
+    n = put_str(t, 0, name); n = put_str(t, n, " hook installed (-> "); n = put_str(t, n, cpl_action_name(act));
+    n = put_str(t, n, "): handler "); n = put_hex(t, n, h);
     n = put_str(t, n, " valid "); n = put_hex(t, n, f.valid); n = put_str(t, n, " decode "); n = put_hex(t, n, f.decode);
     n = put_str(t, n, " notify "); n = put_hex(t, n, f.notify); t[n] = 0; clog(t);
 }
-static void tel_restore() {
-    if (g_tel_slot) {
-        if (*g_tel_slot == (unsigned long)&tel_hook) *g_tel_slot = g_tel_b->handler;
-        g_tel_slot = 0;
+static void mfl_btn_restore(MflBtnState* st, MsgHandler hook_fn, const char* tag) {
+    if (st->slot) {
+        if (*st->slot == (unsigned long)hook_fn) *st->slot = st->b->handler;
+        st->slot = 0;
     }
-    if (g_tel_down) tel_release_held("session end");
-    g_tel_cic = 0;
+    if (st->swallowed || st->held_btn_p1) mfl_btn_release_held(st, tag, "session end");
+    st->cic_down = 0;
+}
+static void ptt_install(void* self) {
+    mfl_btn_install(&g_ptt, CPL_BTN_MFL_VOICE, kPttVtable, &ptt_hook, self, "ptt",
+                    "[cpl.ptt.no_vtable]", "[cpl.ptt.bad_handler]");
+}
+static void ptt_restore() { mfl_btn_restore(&g_ptt, &ptt_hook, "ptt"); }
+static void tel_install(void* self) {
+    mfl_btn_install(&g_tel, CPL_BTN_MFL_TEL, kTelVtable, &tel_hook, self, "tel",
+                    "[cpl.tel.no_vtable]", "[cpl.tel.bad_handler]");
+}
+static void tel_restore() { mfl_btn_restore(&g_tel, &tel_hook, "tel_mfl"); }
+/* The scroll wheel's short push (roller_hook): its mfl_wheel_press action as a tap, down and up at once. */
+static MflBtnState g_rol_btn;
+static int roller_push_ok() {
+    int act = (int)btn_cfg()->action[CPL_BTN_MFL_WHEEL_PRESS];
+    if (act == CPL_ACT_PLAY_PAUSE || act == CPL_ACT_PLAY || act == CPL_ACT_PAUSE ||
+        act == CPL_ACT_NEXT || act == CPL_ACT_PREV)
+        return roller_source_ok();
+    return btn_act_ready(act);
+}
+static void roller_push_send() {
+    mfl_btn_press(&g_rol_btn, CPL_BTN_MFL_WHEEL_PRESS, "roller push");
+    mfl_btn_up(&g_rol_btn, "roller push");
 }
 
-/* ---- TerminalUI hardkeys: MENU -> CarPlay Home, OPTION -> CIC Home,
- *      NAV -> CarPlay Maps, CD/MEDIA -> CarPlay Now Playing, TEL -> CarPlay Phone ----
+/* ---- TerminalUI hardkeys (MENU, OPTION, MEDIA, RADIO, TEL, NAV) ----
  * Runtime-resolved with no per-build address tables (tui_key_scan.h):
  *   - _ZTV23CTerminalUIInputHandler word 5 (+0x14): CTerminalUIInputHandler::handleKeyCode(
  *       this, keyCode, bPressed, bLong, int* steps), verified by tui_key_check_handler().
@@ -2911,11 +3162,12 @@ static void tel_restore() {
  *       _ZTV22CHmiApplicationManager + 8 and valid vtable +0x14 (setActiveApp(15)).
  *
  * Safety:
- *   - If handleKeyCode check fails: no hook installed (all hardkeys stay stock CIC).
- *   - If CHmiApplicationManager resolution fails: MENU and OPTION stay stock CIC so the user
- *     is never stranded without a CIC Home button; NAV/MEDIA/TEL shortcuts still run.
+ *   - CHmiApplicationManager is always resolved (also used by the OEM exit icon).
+ *   - If all 6 TUI hardkeys are configured to stock, _ZTV23CTerminalUIInputHandler is not hooked.
+ *   - If CHmiApplicationManager resolution fails: MENU and any cic_home binding stay stock CIC so
+ *     the user is never stranded without a CIC Home button; all other hardkeys still run.
  *   - Only active while CarPlay is shown on screen (g_live_disp && !g_cam). Outside CarPlay
- *     every key passes straight to HmiMain's original handler. RADIO (5) is always stock CIC.
+ *     every key passes straight to HmiMain's original handler.
  *   - Installed at Connect (keys_install), restored at session end and destroy (keys_restore). */
 static const char kTuiKeyVtable[] = "_ZTV23CTerminalUIInputHandler";
 static const char kMainMenuCtrlEv[] = "_ZN14CHmiMainMenuL615controllerEventEPK9CHmiEvent";
@@ -2924,6 +3176,7 @@ enum {
     CIC_KEY_MENU   = 1,
     CIC_KEY_OPTION = 3,
     CIC_KEY_MEDIA  = 4,   /* CD / MEDIA hardkey */
+    CIC_KEY_RADIO  = 5,   /* RADIO hardkey */
     CIC_KEY_TEL    = 6,   /* TEL hardkey */
     CIC_KEY_NAV    = 7,   /* NAV hardkey */
     CIC_APP_MAINMENU = 15
@@ -2936,23 +3189,29 @@ struct TuiKeyState {
     unsigned long appmgr_vptr;
     int appmgr_ok;
 };
+struct TuiKeySlot {
+    int swallowed;       /* press consumed by CarPlay (also consume release) */
+    int held_btn_p1;     /* AP_BUTTON_* + 1 sent down, 0 = none */
+    int cic_home_armed;  /* fire tui_go_cic_home() on release */
+};
 static TuiKeyState g_tk;
-static int g_home_held = 0;       /* AP_BUTTON_HOME sent down to the phone */
-static int g_menu_swallowed = 0;  /* MENU down was consumed by us (also consume its up) */
-static int g_opt_held = 0;        /* OPTION down was consumed by us (trigger CIC Home on up) */
-static unsigned g_ui_key_held = 0; /* bitmask of requestUI hardkeys held: 1=NAV, 2=MEDIA, 4=TEL */
+static TuiKeySlot g_tui_slots[CPL_BTN_TUI_COUNT];
+static int g_tk_appmgr_ready() { return g_tk.appmgr_ok; }
 static void tui_keys_release(const char* why) {
-    if (g_home_held) {
-        g_home_held = 0;
-        int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_HOME, 0) : -1;
+    for (int i = 0; i < CPL_BTN_TUI_COUNT; ++i) {
+        int held = g_tui_slots[i].held_btn_p1;
+        g_tui_slots[i].swallowed = 0;
+        g_tui_slots[i].held_btn_p1 = 0;
+        g_tui_slots[i].cic_home_armed = 0;
+        if (!held) continue;
+        int btn = held - 1;
+        int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, btn, 0) : -1;
         if (g_logs) {
-            char b[96]; unsigned n = put_str(b, 0, "CarPlay Home released (");
-            n = put_str(b, n, why); n = put_str(b, n, "), rc"); b[n] = 0; clog_val(b, rc);
+            char b[112]; unsigned n = put_str(b, 0, "KEY "); n = put_str(b, n, cpl_button_name(i));
+            n = put_str(b, n, " released ("); n = put_str(b, n, why); n = put_str(b, n, "), rc");
+            b[n] = 0; clog_val(b, rc);
         }
     }
-    g_menu_swallowed = 0;
-    g_opt_held = 0;
-    g_ui_key_held = 0;
 }
 static int tui_go_cic_home(const char* why) {
     if (!g_tk.appmgr_ok || !g_tk.get_appmgr || !g_tk.appmgr_vptr) return 0;
@@ -2980,86 +3239,83 @@ static int tui_go_cic_home(const char* why) {
 }
 static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
-    int active = g_live_disp && !g_cam;
-    if (k == CIC_KEY_MENU && g_tk.appmgr_ok) {
-        if (pressed) {
-            if (active && g_cp_input) {
-                g_menu_swallowed = 1;
-                if (!g_home_held) {
-                    int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_HOME, 1);
-                    if (rc == 0) { g_home_held = 1; clog("KEY menu -> CarPlay Home down"); }
-                    else clog_val("[cpl.tui_key.home_drop] KEY menu down not taken, rc", rc);
-                }
-                return 1;
-            }
-        } else if (g_home_held || g_menu_swallowed) {
-            int was_held = g_home_held;
-            g_home_held = 0; g_menu_swallowed = 0;
-            if (was_held) {
-                int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_HOME, 0) : -1;
-                if (rc == 0) clog("KEY menu -> CarPlay Home up");
-                else clog_val("[cpl.tui_key.home_drop] KEY menu up not taken, rc", rc);
-            }
+    int btn = cpl_button_from_tui_key(k);
+    if (btn < 0) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+    TuiKeySlot& sl = g_tui_slots[btn];
+    const char* bname = cpl_button_name(btn);
+    if (!pressed) {
+        if (!sl.swallowed) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+        int held = sl.held_btn_p1;
+        int do_cic_home = sl.cic_home_armed;
+        sl.swallowed = 0; sl.held_btn_p1 = 0; sl.cic_home_armed = 0;
+        if (held) {
+            int ap_btn = held - 1;
+            int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, ap_btn, 0) : -1;
+            clog_btn_action(bname, cpl_action_name(btn_cfg()->action[btn]), "up", rc);
+        }
+        if (do_cic_home) {
+            char why[48]; unsigned n = put_str(why, 0, bname); n = put_str(why, n, " -> CIC Home"); why[n] = 0;
+            tui_go_cic_home(why);
+        }
+        return 1;
+    }
+    if (sl.swallowed) return 1;                            /* ignore long-press repeats while held */
+    int act = cpl_button_effective_tui(btn_cfg(), btn, g_tk.appmgr_ok);
+    if (act == CPL_ACT_STOCK) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+    if (!(g_live_disp && !g_cam)) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+    if (act == CPL_ACT_CIC_HOME) {
+        sl.swallowed = 1;
+        sl.cic_home_armed = 1;
+        clog_btn_action(bname, "cic_home", "down (on release)", 0);
+        return 1;
+    }
+    if (!g_cp_input) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+    if (act == CPL_ACT_SIRI && !voice_lib()) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+    if (act == CPL_ACT_CALL || act == CPL_ACT_CALL_ONLY) {
+        int cs = tel_call_state();
+        if (cs == CPL_CALL_ACTIVE) {
+            sl.swallowed = 1;
+            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_END, 1);
+            if (rc == 0) sl.held_btn_p1 = AP_BUTTON_CALL_END + 1;
+            clog_btn_action(bname, "call_end", "down", rc);
             return 1;
         }
-    } else if (k == CIC_KEY_OPTION && g_tk.appmgr_ok) {
-        if (pressed) {
-            if (active) {
-                if (!g_opt_held) { g_opt_held = 1; clog("KEY option down (CIC Home on release)"); }
-                return 1;
-            }
-        } else if (g_opt_held) {
-            g_opt_held = 0;
-            tui_go_cic_home();
+        if (cs == CPL_CALL_RINGING) {
+            sl.swallowed = 1;
+            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_ACCEPT, 1);
+            if (rc == 0) sl.held_btn_p1 = AP_BUTTON_CALL_ACCEPT + 1;
+            clog_btn_action(bname, "call_accept", "down", rc);
             return 1;
         }
-    } else if (k == CIC_KEY_NAV || k == CIC_KEY_MEDIA || k == CIC_KEY_TEL) {
-        unsigned bit = k == CIC_KEY_NAV ? 1u : k == CIC_KEY_MEDIA ? 2u : 4u;
-        int ui_id = k == CIC_KEY_NAV ? CPL_UI_MAPS : k == CIC_KEY_MEDIA ? CPL_UI_NOW_PLAYING : CPL_UI_PHONE;
-        if (pressed) {
-            if (active && g_cp_input) {
-                if (!(g_ui_key_held & bit)) {
-                    g_ui_key_held |= bit;
-                    int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, ui_id, 0);
-                    if (g_logs) {
-                        const char* tag = k == CIC_KEY_NAV   ? "KEY nav -> CarPlay Maps"
-                                        : k == CIC_KEY_MEDIA ? "KEY media -> CarPlay Now Playing"
-                                                             : "KEY tel -> CarPlay Phone";
-                        if (rc == 0) clog(tag);
-                        else {
-                            char b[96]; unsigned n = put_str(b, 0, "[cpl.tui_key.ui_drop] ");
-                            n = put_str(b, n, tag); n = put_str(b, n, " not taken, rc");
-                            b[n] = 0; clog_val(b, rc);
-                        }
-                    }
-                }
-                return 1;
-            }
-        } else if (g_ui_key_held & bit) {
-            g_ui_key_held &= ~bit;
-            return 1;
+        if (act == CPL_ACT_CALL_ONLY) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+        sl.swallowed = 1;
+        int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
+        clog_btn_action(bname, "phone", "", rc);
+        return 1;
+    }
+    int ui_id = btn_action_ui(act);
+    if (ui_id >= 0) {
+        sl.swallowed = 1;
+        int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, ui_id, 0);
+        clog_btn_action(bname, cpl_action_name(act), "", rc);
+        return 1;
+    }
+    int hid = btn_action_hid(act);
+    if (hid >= 0) {
+        sl.swallowed = 1;
+        int rc = g_cp_input(CICPLAY_IN_BUTTON, hid, 1);
+        if (rc == 0) {
+            sl.held_btn_p1 = hid + 1;
+            if (hid == AP_BUTTON_SIRI) voice_ptt_kick();
         }
+        clog_btn_action(bname, cpl_action_name(act), "down", rc);
+        return 1;
     }
     return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
 }
 static void tui_key_install(void* self) {
-    if (g_tk.slot) return;
-    unsigned long* vt = self ? (unsigned long*)dlsym(self, kTuiKeyVtable) : 0;
-    unsigned long* slot = vt ? vt + 5 : 0;                 /* _ZTV23CTerminalUIInputHandler + 0x14 */
-    unsigned long h = slot ? *slot : 0;
     char t[192]; unsigned n;
-    if (!tui_code_ptr(h)) {
-        n = put_str(t, 0, "[cpl.tui_key.no_vtable] tui key hook disabled: vt="); n = put_hex(t, n, (unsigned long)vt);
-        n = put_str(t, n, " slot="); n = put_hex(t, n, h); t[n] = 0; clog(t);
-        return;
-    }
-    int hrc = tui_key_check_handler((const unsigned char*)h, TUI_HANDLER_SCAN_BYTES);
-    if (hrc != TUI_SCAN_OK) {
-        n = put_str(t, 0, "[cpl.tui_key.bad_handler] tui key hook disabled: handler="); n = put_hex(t, n, h);
-        n = put_str(t, n, " rc="); n = put_int(t, n, hrc); t[n] = 0; clog(t);
-        return;
-    }
-    /* Resolve CHmiApplicationManager::getInstance() for OPTION -> CIC Home (no build table). */
+    /* Always resolve CHmiApplicationManager::getInstance() (used by cic_home buttons and OEM exit icon). */
     unsigned long get_inst = 0, appmgr_vptr = 0;
     int appmgr_ok = 0;
     void* ctrl_ev = self ? dlsym(self, kMainMenuCtrlEv) : 0;
@@ -3074,27 +3330,48 @@ static void tui_key_install(void* self) {
             unsigned long set_fn = mgr && *(unsigned long*)mgr == appmgr_vptr ? appvt[7] : 0;
             if (tui_code_ptr(set_fn)) appmgr_ok = 1;
             else {
-                n = put_str(t, 0, "[cpl.tui_key.no_appmgr] MENU/OPTION swap disabled: mgr=");
+                n = put_str(t, 0, "[cpl.tui_key.no_appmgr] CIC Home disabled: mgr=");
                 n = put_hex(t, n, (unsigned long)mgr); n = put_str(t, n, " vptr=");
                 n = put_hex(t, n, mgr ? *(unsigned long*)mgr : 0); n = put_str(t, n, " want=");
                 n = put_hex(t, n, appmgr_vptr); n = put_str(t, n, " set="); n = put_hex(t, n, set_fn);
                 t[n] = 0; clog(t);
             }
         } else {
-            n = put_str(t, 0, "[cpl.tui_key.no_appmgr] MENU/OPTION swap disabled: scan rc=");
+            n = put_str(t, 0, "[cpl.tui_key.no_appmgr] CIC Home disabled: scan rc=");
             n = put_int(t, n, arc); n = put_str(t, n, " ce="); n = put_hex(t, n, ce); t[n] = 0; clog(t);
         }
     } else {
-        n = put_str(t, 0, "[cpl.tui_key.no_appmgr] MENU/OPTION swap disabled: ce=");
+        n = put_str(t, 0, "[cpl.tui_key.no_appmgr] CIC Home disabled: ce=");
         n = put_hex(t, n, ce); n = put_str(t, n, " appvt="); n = put_hex(t, n, (unsigned long)appvt);
         t[n] = 0; clog(t);
     }
+    g_tk.get_appmgr = get_inst; g_tk.appmgr_vptr = appmgr_vptr; g_tk.appmgr_ok = appmgr_ok;
+
+    if (g_tk.slot) return;
+    if (!cpl_button_any_tui(btn_cfg())) {
+        clog("tui key hook disabled by config (all TUI hardkeys stock)");
+        return;
+    }
+    unsigned long* vt = self ? (unsigned long*)dlsym(self, kTuiKeyVtable) : 0;
+    unsigned long* slot = vt ? vt + 5 : 0;                 /* _ZTV23CTerminalUIInputHandler + 0x14 */
+    unsigned long h = slot ? *slot : 0;
+    if (!tui_code_ptr(h)) {
+        n = put_str(t, 0, "[cpl.tui_key.no_vtable] tui key hook disabled: vt="); n = put_hex(t, n, (unsigned long)vt);
+        n = put_str(t, n, " slot="); n = put_hex(t, n, h); t[n] = 0; clog(t);
+        return;
+    }
+    int hrc = tui_key_check_handler((const unsigned char*)h, TUI_HANDLER_SCAN_BYTES);
+    if (hrc != TUI_SCAN_OK) {
+        n = put_str(t, 0, "[cpl.tui_key.bad_handler] tui key hook disabled: handler="); n = put_hex(t, n, h);
+        n = put_str(t, n, " rc="); n = put_int(t, n, hrc); t[n] = 0; clog(t);
+        return;
+    }
     /* field by field: avoid 20-byte struct copy sfunc (__movstr) on SH4 */
-    g_tk.orig = h; g_tk.get_appmgr = get_inst; g_tk.appmgr_vptr = appmgr_vptr; g_tk.appmgr_ok = appmgr_ok;
+    g_tk.orig = h;
     g_tk.slot = slot; *slot = (unsigned long)&tui_key_hook;   /* one aligned store */
     n = put_str(t, 0, "tui key hook installed: orig="); n = put_hex(t, n, h);
-    n = put_str(t, n, " menu/option="); n = put_int(t, n, appmgr_ok);
-    n = put_str(t, n, " ui=nav/media/tel appmgr_get="); n = put_hex(t, n, get_inst); t[n] = 0; clog(t);
+    n = put_str(t, n, " appmgr_ok="); n = put_int(t, n, appmgr_ok);
+    n = put_str(t, n, " appmgr_get="); n = put_hex(t, n, get_inst); t[n] = 0; clog(t);
 }
 static void tui_key_restore() {
     if (g_tk.slot) {
@@ -3128,7 +3405,9 @@ static const TuiVideoBuild kTuiVideoBuilds[] = {
     {"B1103-500-1049A (Build 44)", 0x091a3f64UL, 34, 0x089c799cUL, 0xff7ab86cUL, 0x089c79acUL, 0x2f962f86UL},
     {"B1009-500-1023AJ (Build 100)", 0x08f1c6b4UL, 26, 0x08917b14UL, 0xff996d3cUL, 0x08917b24UL, 0x2f962f86UL},
     {"B1009-500-1023B (Build 103)", 0x08f1b9c4UL, 26, 0x08917904UL, 0xff99789cUL, 0x08917914UL, 0x2f962f86UL},
+    {"B1107-501-1123B (F10 1107)", 0x091e1928UL, 34, 0x089dc13cUL, 0xff77dce0UL, 0x089dc14cUL, 0x2f962f86UL},
     {"B1107-501-1123I (Build 23)", 0x091e31ccUL, 34, 0x089dc9e8UL, 0xff77cce8UL, 0x089dc9f8UL, 0x2f962f86UL},
+    {"B1107-501-1123Q (Build 41)", 0x091e4230UL, 34, 0x089dd2c0UL, 0xff77c55cUL, 0x089dd2d0UL, 0x2f962f86UL},
 };
 static const TuiVideoBuild* g_tuiv_b = 0;
 static unsigned long* g_tuiv_slot = 0;
@@ -3246,10 +3525,22 @@ static GpsRawBuild kGpsRawBuilds[] = {
     {"B1009-500-1023B (Build 103)",
      0x08f4f414UL, 0x08b24fa0UL, 0x2f962f86UL, 0x2fe62fc6UL,
      0x08f4f9ecUL, 0x08b22674UL, 0x2f962f86UL, 0x2fe62fc6UL},
+    /* HmiMain SWFL 008_017_002 (B1107-501-1123B Build 14, F10/F11) */
+    {"B1107-501-1123B (F10 1107)",
+     0x09217434UL, 0x08c13c10UL, 0x2f962f86UL, 0x2fe62fc6UL,
+     0x09217a0cUL, 0x08c112e4UL, 0x2f962f86UL, 0x2fe62fc6UL},
     /* HmiMain B1107-501-1123I Build 23 (M11381A): handlers equal 9283417A's byte for byte */
     {"B1107-501-1123I (Build 23)",
      0x09218cd8UL, 0x08c144bcUL, 0x2f962f86UL, 0x2fe62fc6UL,
      0x092192b0UL, 0x08c11b90UL, 0x2f962f86UL, 0x2fe62fc6UL},
+    /* HmiMain B1107-501-1123Q Build 41 (M12051A): handlers equal 1123S's byte for byte */
+    {"B1107-501-1123Q (Build 41)",
+     0x09219d3cUL, 0x08c14e84UL, 0x2f962f86UL, 0x2fe62fc6UL,
+     0x0921a314UL, 0x08c12558UL, 0x2f962f86UL, 0x2fe62fc6UL},
+    /* HmiMain B1003-500-0947B Build 51: other code, the same fields at the same offsets (+0x7c..+0x96 / +0x7c..+0x8a) */
+    {"B1003-500-0947B (Build 51)",
+     0x08d2d2c4UL, 0x0898ddf8UL, 0x2f962f86UL, 0x2fe62fc6UL,
+     0x08d2d89cUL, 0x0898b670UL, 0x2f962f86UL, 0x2fe62fc6UL},
 };
 static const char kGpsRawVtable[] = "_ZTVN14CPxyNavigation12CGPS_RawDataE";
 static const char kPosVtable[] = "_ZTVN14CPxyNavigation13CPos_PositionE";
@@ -3474,10 +3765,11 @@ static void gps_restore() {
     if (g_gps_mtx_ready) pthread_mutex_unlock(g_gps_mtx);
 }
 static void keys_install() {
+    buttons_load();
     void* self = dlopen(0, 2);
+    tui_key_install(self);                                 /* needs no HmiMain profile; resolves appmgr first */
     ptt_install(self);                                     /* needs no HmiMain profile */
     tel_install(self);                                     /* needs no HmiMain profile */
-    tui_key_install(self);                                 /* needs no HmiMain profile */
     if (!iba_profile_select()) { clog("keys: HmiMain not supported, no skip-key hook"); return; }
     if (!g_keys_xlat) {                                    /* this HmiMain build, once */
         for (int k = 0; k < 2; ++k) { g_kh[k].orig = iba_a(g_kh[k].orig); g_kh[k].getter = iba_a(g_kh[k].getter); }
@@ -3486,13 +3778,21 @@ static void keys_install() {
     for (int k = 0; k < 2; ++k) {
         KeyHook& h = g_kh[k];
         if (h.slot) continue;
+        if (btn_cfg()->action[k == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP] != CPL_ACT_SKIP) {
+            clog(k ? "keys panel hook disabled by config (stock)" : "keys mfl hook disabled by config (stock)");
+            continue;
+        }
         unsigned long* vt = self ? (unsigned long*)dlsym(self, h.vtable) : 0;
         unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes */
         const unsigned long* g = (const unsigned long*)h.getter;
         int ok = slot && *slot == h.orig && g[0] == kKeyGetterSig[0] && g[1] == kKeyGetterSig[1] && g[2] == kKeyGetterSig[2];
-        if (ok) { h.slot = slot; *slot = (unsigned long)h.hook; }   /* one aligned store */
+        if (ok) {
+            key_quiet_find(&g_kq[k], h.orig, 3, k ? "keys panel" : "keys mfl");   /* before the hook can run */
+            h.slot = slot; *slot = (unsigned long)h.hook;   /* one aligned store */
+        }
         clog_val(k ? "keys panel hook" : "keys mfl hook", ok ? 1 : slot ? (int)*slot : 0);
     }
+    roller_install(self);
     tuiv_install(self);
     gps_install(self);
 }
@@ -3503,9 +3803,11 @@ static void keys_restore() {
         if (!h.slot) continue;
         if (*h.slot == (unsigned long)h.hook) *h.slot = h.orig;
         h.slot = 0;
+        key_quiet_reset(&g_kq[k]);
     }
     if (g_key_held && g_cp_input) { g_cp_input(CICPLAY_IN_BUTTON, g_key_held - 1, 0); }
     g_key_held = 0;
+    roller_restore();
     ptt_restore();
     tel_restore();
     tui_key_restore();

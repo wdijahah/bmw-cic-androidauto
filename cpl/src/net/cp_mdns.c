@@ -421,6 +421,158 @@ size_t cp_mdns_handle_query(const struct cp_mdns_cfg *cfg, const uint8_t *pkt, s
                           out, out_cap);
 }
 
+/* ---- extra services (cfg->extra) ---- */
+
+static void db_name_extra_service(struct dns_buf *b, const struct cp_mdns_extra *ex)
+{
+    db_label(b, ex->service);
+    db_label(b, "_tcp");
+    db_label(b, "local");
+    db_u8(b, 0);
+}
+
+static void db_name_extra_instance(struct dns_buf *b, const struct cp_mdns_extra *ex)
+{
+    db_label(b, ex->instance);
+    db_name_extra_service(b, ex);
+}
+
+static void patch_rdlen(struct dns_buf *b, size_t rdlen_pos, size_t start)
+{
+    if (!b->err) {
+        uint16_t rdl = (uint16_t)(b->len - start);
+        b->p[rdlen_pos] = (uint8_t)(rdl >> 8);
+        b->p[rdlen_pos + 1] = (uint8_t)rdl;
+    }
+}
+
+static size_t build_extra(const struct cp_mdns_cfg *cfg, const struct cp_mdns_extra *ex, uint32_t ttl,
+                          int want_ptr, int want_srv, int want_txt, uint8_t *out, size_t out_cap)
+{
+    struct dns_buf b;
+    size_t rdlen_pos, start;
+    uint16_t ancount = 0;
+    if (out_cap < 12)
+        return 0;
+    b.p = out;
+    b.len = 0;
+    b.cap = out_cap;
+    b.err = 0;
+    db_u16(&b, 0);
+    db_u16(&b, 0x8400);
+    db_u16(&b, 0);
+    db_u16(&b, 0);
+    db_u16(&b, 0);
+    db_u16(&b, 0);
+    if (want_ptr) {
+        db_name_extra_service(&b, ex);
+        db_u16(&b, DNS_TYPE_PTR);
+        db_u16(&b, DNS_CLASS_IN);
+        db_u32(&b, ttl);
+        rdlen_pos = b.len;
+        db_u16(&b, 0);
+        start = b.len;
+        db_name_extra_instance(&b, ex);
+        patch_rdlen(&b, rdlen_pos, start);
+        ancount++;
+    }
+    if (want_srv) {
+        db_name_extra_instance(&b, ex);
+        db_u16(&b, DNS_TYPE_SRV);
+        db_u16(&b, (uint16_t)(DNS_CLASS_IN | DNS_CACHE_FLUSH));
+        db_u32(&b, ttl);
+        rdlen_pos = b.len;
+        db_u16(&b, 0);
+        start = b.len;
+        db_u16(&b, 0);
+        db_u16(&b, 0);
+        db_u16(&b, ex->port);
+        db_name_host(&b, cfg);
+        patch_rdlen(&b, rdlen_pos, start);
+        ancount++;
+    }
+    if (want_txt) {
+        db_name_extra_instance(&b, ex);
+        db_u16(&b, DNS_TYPE_TXT);
+        db_u16(&b, (uint16_t)(DNS_CLASS_IN | DNS_CACHE_FLUSH));
+        db_u32(&b, ttl);
+        db_u16(&b, ex->txt_len);
+        db_bytes(&b, ex->txt, ex->txt_len);
+        ancount++;
+    }
+    /* The host's addresses with the SRV that names it. */
+    if (want_srv && cfg->has_ipv4) {
+        append_a(&b, cfg, ttl);
+        ancount++;
+    }
+    if (want_srv && cfg->has_ipv6) {
+        append_aaaa(&b, cfg, ttl);
+        ancount++;
+    }
+    if (b.err || ancount == 0)
+        return 0;
+    out[6] = (uint8_t)(ancount >> 8);
+    out[7] = (uint8_t)ancount;
+    return b.len;
+}
+
+size_t cp_mdns_build_announce_extra(const struct cp_mdns_cfg *cfg, int i, uint32_t ttl, uint8_t *out,
+                                    size_t out_cap)
+{
+    if (!cfg || i < 0 || i >= cfg->extra_count || !out)
+        return 0;
+    return build_extra(cfg, &cfg->extra[i], ttl, 1, 1, 1, out, out_cap);
+}
+
+size_t cp_mdns_handle_query_extra(const struct cp_mdns_cfg *cfg, int i, const uint8_t *pkt, size_t len,
+                                  uint8_t *out, size_t out_cap, int *unicast)
+{
+    char svc_fqdn[64], inst_fqdn[192];
+    const struct cp_mdns_extra *ex;
+    uint16_t flags, qdcount, q;
+    size_t off = 12;
+    int want_ptr = 0, want_srv = 0, want_txt = 0, any_qu = 0;
+    if (unicast)
+        *unicast = 0;
+    if (!cfg || i < 0 || i >= cfg->extra_count || !pkt || len < 12)
+        return 0;
+    ex = &cfg->extra[i];
+    flags = (uint16_t)((pkt[2] << 8) | pkt[3]);
+    if (flags & 0x8000u)
+        return 0;
+    qdcount = (uint16_t)((pkt[4] << 8) | pkt[5]);
+    snprintf(svc_fqdn, sizeof(svc_fqdn), "%s._tcp.local", ex->service);
+    snprintf(inst_fqdn, sizeof(inst_fqdn), "%s.%s", ex->instance, svc_fqdn);
+    for (q = 0; q < qdcount && off < len; q++) {
+        char qname[256];
+        uint16_t qtype, qclass;
+        if (dns_read_name(pkt, len, &off, qname, sizeof(qname)) != 0 || off + 4 > len)
+            break;
+        qtype = (uint16_t)((pkt[off] << 8) | pkt[off + 1]);
+        qclass = (uint16_t)((pkt[off + 2] << 8) | pkt[off + 3]);
+        off += 4;
+        if ((qclass & 0x7fffu) != DNS_CLASS_IN && (qclass & 0x7fffu) != DNS_TYPE_ANY)
+            continue;
+        if (ci_eq(qname, svc_fqdn) && (qtype == DNS_TYPE_PTR || qtype == DNS_TYPE_ANY)) {
+            want_ptr = want_srv = want_txt = 1;
+        } else if (ci_eq(qname, inst_fqdn)) {
+            if (qtype == DNS_TYPE_SRV || qtype == DNS_TYPE_ANY)
+                want_srv = 1;
+            if (qtype == DNS_TYPE_TXT || qtype == DNS_TYPE_ANY)
+                want_txt = 1;
+        } else {
+            continue;
+        }
+        if (qclass & DNS_QU_BIT)
+            any_qu = 1;
+    }
+    if (!want_ptr && !want_srv && !want_txt)
+        return 0;
+    if (unicast)
+        *unicast = any_qu;
+    return build_extra(cfg, ex, MDNS_TTL_DEFAULT, want_ptr, want_srv, want_txt, out, out_cap);
+}
+
 /* ---- the phone's _carplay-ctrl._tcp ---- */
 
 #define CTRL_SERVICE "_carplay-ctrl._tcp.local"
@@ -564,13 +716,15 @@ static void mdns_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_a
                 mdns_send_mcast(m, out, rlen);
             }
         }
-        rlen = cp_mdns_handle_query(&m->cfg, in, p->tot_len, out, sizeof(out), &unicast);
-        if (rlen > 0) {
-            if (unicast && addr && port) {
+        for (int i = -1; i < m->cfg.extra_count; i++) {
+            rlen = i < 0 ? cp_mdns_handle_query(&m->cfg, in, p->tot_len, out, sizeof(out), &unicast)
+                         : cp_mdns_handle_query_extra(&m->cfg, i, in, p->tot_len, out, sizeof(out), &unicast);
+            if (rlen == 0)
+                continue;
+            if (unicast && addr && port)
                 mdns_send_buf(m, out, rlen, addr, port);
-            } else {
+            else
                 mdns_send_mcast(m, out, rlen);
-            }
         }
     }
     pbuf_free(p);
@@ -618,6 +772,9 @@ struct cp_mdns *cp_mdns_start(struct netif *netif, const struct cp_mdns_cfg *cfg
 
     LOGI(TAG, "mDNS responder up: '%s'._airplay._tcp.local. (%s.local:%u)", m->cfg.instance_name,
          m->cfg.hostname, (unsigned)m->cfg.port);
+    for (int i = 0; i < m->cfg.extra_count; i++)
+        LOGI(TAG, "mDNS also: '%s'.%s._tcp.local. (port %u, TXT %u bytes)", m->cfg.extra[i].instance,
+             m->cfg.extra[i].service, (unsigned)m->cfg.extra[i].port, (unsigned)m->cfg.extra[i].txt_len);
     cp_mdns_announce(m);
     return m;
 }
@@ -629,10 +786,17 @@ void cp_mdns_announce(struct cp_mdns *m)
     if (!m || !m->pcb)
         return;
     rlen = cp_mdns_build_announce(&m->cfg, MDNS_TTL_DEFAULT, out, sizeof(out));
-    if (rlen == 0)
-        return;
     LOCK_TCPIP_CORE();
-    mdns_send_mcast(m, out, rlen);
+    if (rlen > 0)
+        mdns_send_mcast(m, out, rlen);
+    for (int i = 0; i < m->cfg.extra_count; i++) {
+        rlen = cp_mdns_build_announce_extra(&m->cfg, i, MDNS_TTL_DEFAULT, out, sizeof(out));
+        if (rlen > 0)
+            mdns_send_mcast(m, out, rlen);
+        else
+            LOGW(TAG, "[mdns.extra.too_big] '%s'.%s does not fit one packet: not announced", m->cfg.extra[i].instance,
+                 m->cfg.extra[i].service);
+    }
     UNLOCK_TCPIP_CORE();
 }
 
@@ -658,6 +822,11 @@ void cp_mdns_stop(struct cp_mdns *m)
     if (m->pcb) {
         if (rlen > 0)
             mdns_send_mcast(m, out, rlen);
+        for (int i = 0; i < m->cfg.extra_count; i++) {
+            rlen = cp_mdns_build_announce_extra(&m->cfg, i, 0, out, sizeof(out));
+            if (rlen > 0)
+                mdns_send_mcast(m, out, rlen);
+        }
         udp_recv(m->pcb, NULL, NULL);
         udp_remove(m->pcb);
         m->pcb = NULL;

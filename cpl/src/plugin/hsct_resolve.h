@@ -11,11 +11,16 @@
  * guessing or overrunning a table.
  *
  * Plain C, freestanding (for gcc 3.3.5 C++ SH4 in CPPlugin.cpp and host tests).
- * Uses no integer division/modulo (avoids SH4 libgcc __udivsi3_i4 sfunc imports) and no large struct copies. */
+ * Uses no integer division/modulo (avoids SH4 libgcc __udivsi3_i4 sfunc imports) and no large struct copies.
+ *
+ * B1003-500-0947B has neither entData nor irtData: one table, CAudioSourceSinkData::data, holds the same
+ * 16-byte rows (its 31 rows are entData's first 31 of B1009-500-1019C, with 0x80; no IRT rows). It is
+ * passed as the entertainment table with no IRT table (irt 0, irt_size 0). */
 
 #define HSCT_VTABLE_SYM   "_ZTVN20CPxyConnectionMaster27CHighSyncConnectionTableExtE"
 #define HSCT_ENT_DATA_SYM "_ZN20CAudioSourceSinkData7entDataE"
 #define HSCT_IRT_DATA_SYM "_ZN20CAudioSourceSinkData7irtDataE"
+#define HSCT_DATA_SYM     "_ZN20CAudioSourceSinkData4dataE"   /* B1003-500-0947B: entData's place, no irtData */
 
 enum {
     HSCT_ROW_BYTES      = 16,
@@ -183,18 +188,21 @@ static int hsct_row_ok(const unsigned char* row, unsigned int* out_id) {
 }
 
 /* Extracts speaker entertainment connection IDs from CAudioSourceSinkData::entData minus irtData
- * (excluding mute 0x12). Validates row structure and bounds without reading past ent_size or irt_size. */
+ * (excluding mute 0x12). Validates row structure and bounds without reading past ent_size or irt_size.
+ * irt 0 with irt_size 0: the build has no IRT table (B1003-500-0947B's CAudioSourceSinkData::data);
+ * an irtData that exists must still have rows. */
 static int hsct_parse_ent_conns(const unsigned char* ent, unsigned long ent_size,
                                 const unsigned char* irt, unsigned long irt_size,
                                 unsigned short* out_ids, unsigned out_cap, unsigned* out_count) {
     unsigned long ent_rows, irt_rows, i, j, ent_a, irt_a;
     unsigned n = 0;
     int has_ent_conn = 0;
+    int no_irt = !irt && irt_size == 0;
     if (out_count) *out_count = 0;
-    if (!ent || !irt || !out_ids || !out_cap || !out_count) return HSCT_ERR_ARG;
+    if (!ent || (!irt && !no_irt) || !out_ids || !out_cap || !out_count) return HSCT_ERR_ARG;
 
     if (ent_size == 0 || (ent_size & (HSCT_ROW_BYTES - 1UL)) != 0) return HSCT_ERR_ENT_SIZE;
-    if (irt_size == 0 || (irt_size & (HSCT_ROW_BYTES - 1UL)) != 0) return HSCT_ERR_IRT_SIZE;
+    if (!no_irt && (irt_size == 0 || (irt_size & (HSCT_ROW_BYTES - 1UL)) != 0)) return HSCT_ERR_IRT_SIZE;
     ent_rows = ent_size >> 4;
     irt_rows = irt_size >> 4;
     if (ent_rows > HSCT_MAX_TABLE_ROWS) return HSCT_ERR_ENT_SIZE;

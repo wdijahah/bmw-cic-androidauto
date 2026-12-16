@@ -74,12 +74,26 @@ static void ptt_step(PttVal* r, unsigned op, unsigned long pc, const unsigned ch
     r[0] = u;
 }
 
-/* code: the handler's bytes as mapped at vaddr, len of them readable. 0 and *out set when found. */
-static int ptt_scan(const unsigned char* code, unsigned long len, unsigned long vaddr, PttFns* out) {
+/* Register state at the target of a forward conditional branch (bt, bf, bt/s, bf/s; after the delay slot for the
+ * /s forms). Where the code before the target ends in bra, braf or jmp (the target is reached only by that branch),
+ * the straight-line walk takes r0..r7 from it that it has lost (unknown): B1003-500-0947B's handler calls its error
+ * function on the path before the msg+8 compare, and r5 (msg) is known again only through the branch around that
+ * call. r8..r15 and registers the walk still knows are never taken from it. */
+#define PTT_SCAN_SNAPS 16
+typedef struct { unsigned long pc; PttVal r[16]; } PttSnap;
+
+/* code: the handler's bytes as mapped at vaddr, len of them readable. 0 and *out set when found.
+ * dec_n: decode's third argument, decode(msg, this+124, dec_n); PTT_DEC_2ARG for a two-argument decode(msg, this+124)
+ * (r6 left unknown: CRotarySteps' byte decoder), which keeps the two kinds of handler apart. */
+enum { PTT_DEC_2ARG = -1 };
+static int ptt_scan_dec(const unsigned char* code, unsigned long len, unsigned long vaddr, PttFns* out, int dec_n) {
     PttVal r[16];
     PttCall calls[PTT_SCAN_CALLS];
-    unsigned nc = 0, i, k;
+    PttSnap snaps[PTT_SCAN_SNAPS];
+    unsigned nc = 0, ns = 0, i, k;
     int status_seen = 0, found = 0, any_status = 0;
+    int dead = 0;                     /* 2: an unconditional jump, 1: its delay slot done, the next pc is not fallen into */
+    unsigned long snap_after = 0;     /* a bt/s or bf/s: take the state for this target once its delay slot is done */
     for (k = 0; k < 16; ++k) { r[k].kind = PTT_UNK; r[k].v = 0; }
     r[4].kind = PTT_THIS;
     r[5].kind = PTT_MSG;
@@ -89,6 +103,22 @@ static int ptt_scan(const unsigned char* code, unsigned long len, unsigned long 
         unsigned n = (op >> 8) & 15;
         unsigned long target = 0;
         int call = 0, have_target = 0;
+        if (dead == 1) {   /* only r0..r7 (what a call leaves unknown), only where the walk lost them: never r8..r15 */
+            for (k = 0; k < ns; ++k)
+                if (snaps[k].pc == pc) {
+                    unsigned q;
+                    for (q = 0; q < 8; ++q) if (r[q].kind == PTT_UNK) r[q] = snaps[k].r[q];
+                    break;
+                }
+            dead = 0;
+        } else if (dead == 2) dead = 1;
+        if ((op & 0xf900) == 0x8900 && (op & 0x80) == 0) {                                 /* bt, bf, bt/s, bf/s forward */
+            unsigned long t = pc + 4 + (op & 0xff) * 2;
+            if ((op & 0x0400) == 0) {                                                      /* no delay slot: now */
+                if (ns < PTT_SCAN_SNAPS) { snaps[ns].pc = t; for (k = 0; k < 16; ++k) snaps[ns].r[k] = r[k]; ++ns; }
+            } else snap_after = t;
+        }
+        if ((op & 0xf000) == 0xa000 || (op & 0xf0ff) == 0x0023 || (op & 0xf0ff) == 0x402b) dead = 2;   /* bra, braf, jmp */
         if ((op & 0xf0ff) == 0x0003) {                                                     /* bsrf Rn */
             call = 1;
             if (r[n].kind == PTT_LIT) { target = (pc + 4 + (unsigned long)r[n].v) & 0xffffffffUL; have_target = 1; }
@@ -116,13 +146,21 @@ static int ptt_scan(const unsigned char* code, unsigned long len, unsigned long 
             continue;
         }
         if (op == 0x000b) break;                                                           /* rts: the end */
-        ptt_step(r, op, pc, code, len, vaddr, &status_seen);
+        {
+            unsigned long take = (op & 0xfd00) == 0x8d00 ? 0 : snap_after;   /* the /s branch itself: its slot comes next */
+            ptt_step(r, op, pc, code, len, vaddr, &status_seen);
+            if (take) {
+                if (ns < PTT_SCAN_SNAPS) { snaps[ns].pc = take; for (k = 0; k < 16; ++k) snaps[ns].r[k] = r[k]; ++ns; }
+                snap_after = 0;
+            }
+        }
     }
     for (i = 0; i + 5 <= nc; ++i) {
         const PttCall* c = &calls[i];
         if (!c[0].target || !c[1].target || !c[3].target) continue;
         if (!(ptt_is(c[0].a[0], PTT_THIS, 0) && ptt_is(c[0].a[1], PTT_IMM, 0))) continue;
-        if (!(ptt_is(c[1].a[0], PTT_MSG, 0) && ptt_is(c[1].a[1], PTT_THIS, 124) && ptt_is(c[1].a[2], PTT_IMM, 3))) continue;
+        if (!(ptt_is(c[1].a[0], PTT_MSG, 0) && ptt_is(c[1].a[1], PTT_THIS, 124))) continue;
+        if (dec_n == PTT_DEC_2ARG ? c[1].a[2].kind != PTT_UNK : !ptt_is(c[1].a[2], PTT_IMM, dec_n)) continue;
         if (c[1].next_op != 0x2008) continue;                                              /* tst r0,r0 */
         if (!(c[2].target == c[0].target && ptt_is(c[2].a[0], PTT_THIS, 0) && ptt_is(c[2].a[1], PTT_IMM, 1))) continue;
         if (!(ptt_is(c[3].a[0], PTT_THIS, 80) && ptt_is(c[3].a[1], PTT_THIS, 0))) continue;
@@ -137,5 +175,9 @@ static int ptt_scan(const unsigned char* code, unsigned long len, unsigned long 
     if (found == 1) return PTT_SCAN_OK;
     if (found > 1) return PTT_SCAN_TWICE;
     return any_status ? PTT_SCAN_NO_STATUS : PTT_SCAN_NO_CALLS;
+}
+/* The voice and telephone keys (and CRotaryPress): decode(msg, this+124, 3). */
+static int ptt_scan(const unsigned char* code, unsigned long len, unsigned long vaddr, PttFns* out) {
+    return ptt_scan_dec(code, len, vaddr, out, 3);
 }
 #endif

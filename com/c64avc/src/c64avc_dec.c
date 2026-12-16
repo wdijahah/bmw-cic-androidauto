@@ -1292,6 +1292,10 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
             dec->errors++;
             return C64AVC_ERR_UNSUPPORTED;
         }
+        if (sps->mb_h > dec->dpb.alloc_mb_h) {
+            dec->errors++;
+            return C64AVC_ERR_MEM;
+        }
 
         dec->active_pps = (int8_t)sh.pps_id;
         dec->active_sps = (int8_t)pps->sps_id;

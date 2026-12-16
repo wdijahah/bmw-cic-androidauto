@@ -15,6 +15,8 @@
 
 struct cp_wireless;
 
+struct cp_mdns_extra;
+
 struct cp_wireless_cfg {
     const char *name;           /* car_name() from CPL_NAME_TXT (1..31 ASCII) */
     const char *fw_dir;         /* e.g. /mnt/hbdebug/cpl/fw */
@@ -36,6 +38,9 @@ struct cp_wireless_cfg {
     int (*airplay_came)(void *user);
     void (*on_progress)(void *user, const char *text); /* for the screen, from the join to AirPlay */
     void *user;
+    /* More Bonjour services on the AP beside CarPlay's (net/cp_mdns.h), e.g. a screen mirroring receiver. */
+    const struct cp_mdns_extra *mdns_extra;
+    int mdns_extra_count; /* at most CP_MDNS_EXTRA_MAX */
 };
 
 /* Starts the wireless transport. Does NOT own wlan_usb or bt_usb (caller closes

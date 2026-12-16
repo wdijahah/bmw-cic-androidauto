@@ -82,8 +82,14 @@
 /* Microphone. */
 #define MIC_PACKET_MS 20                      /* DiPlay's default without framesPerPacket */
 #define MIC_PACKET_BYTES_MAX 2048             /* ap_audio_mic_send's limit */
+/* The most LPCM audio one packet carries, so the packet fits one Ethernet frame unfragmented: Apple's receiver caps
+ * each uplink packet at kAirTunesMaxPayloadSizeUDP (1440 = 1500 MTU - 40 IPv6 - 8 UDP - 12 RTP) less 24 for the tag
+ * and nonce (_AirPlayReceiver_SendAudio), and the phone's own 48 kHz stereo packets are this size. 20 ms is over it
+ * only at 48 kHz (1920 bytes mono); a packet there is 708 samples. */
+#define MIC_PCM_BYTES_MAX 1416
 #define MIC_SILENCE_FRAMES 256                /* 16 ms at 16 kHz, one FACBMIC fragment */
-#define CAP_SWITCH_BLOCKS 16                  /* blocks of ~16 ms: the voice sent only zeros, another not */
+#define CAP_SWITCH_BLOCKS 24                  /* ~384 ms of live mic uplink: selected voice zeros, another active */
+#define CAP_SWITCH_PEAK 64                    /* minimum peak to treat another FACBMIC voice as active (not 1-LSB noise) */
 #define CAP_NO_DATA_MS 2000                   /* FACBMIC open but silent this long: reopen */
 #define CAP_RETRY_MS 5000
 #define MIC_STATS_MS 10000
@@ -1985,18 +1991,21 @@ static void mic_feed(struct mic_state *m, int16_t *mono, int frames, int live, u
             m->spp = m->enc ? cp_opus_encoder_frame(m->enc) : 0;
         } else {
             m->spp = rate * MIC_PACKET_MS / 1000;
-            if (m->spp * m->channels * 2 > MIC_PACKET_BYTES_MAX)
-                m->spp = MIC_PACKET_BYTES_MAX / (2 * m->channels);
+            if (m->spp * m->channels * 2 > MIC_PCM_BYTES_MAX)
+                m->spp = MIC_PCM_BYTES_MAX / (2 * m->channels);
         }
         mic_level_reset(m);
         m->sent = m->failed = m->live = m->silent = 0;
         m->stats_at = now_us() + MIC_STATS_MS * 1000u;
         if (!m->rs || m->spp < 1)
             LOGE(TAG, "microphone: %s %d Hz not supported (or no memory), nothing is sent", codec_str(codec), rate);
+        else if (m->enc)
+            LOGI(TAG, "microphone uplink: FACBMIC voice %d, 16000 -> %d Hz, 1 ch, Opus, %d samples (%.2f ms) per packet",
+                 g_cap_voice, rate, m->spp, m->spp * 1000.0 / rate);
         else
-            LOGI(TAG, "microphone uplink: FACBMIC voice %d, 16000 -> %d Hz, %d ch, %s, %d samples "
-                      "(%d ms) per packet",
-                 g_cap_voice, rate, m->channels, codec_str(codec), m->spp, MIC_PACKET_MS);
+            LOGI(TAG, "microphone uplink: FACBMIC voice %d, 16000 -> %d Hz, %d ch, LPCM, %d samples (%.2f ms, %d bytes) "
+                      "per packet",
+                 g_cap_voice, rate, m->channels, m->spp, m->spp * 1000.0 / rate, m->spp * m->channels * 2);
         /* Calls only: Siri is half-duplex (does not listen while speaking), and the canceller costs ~22 % of the
            SH4 CPU at filter length 16, which would starve concurrent wireless video and voice during Siri. */
         if (m->rs && m->spp >= 1 && telephony)
@@ -2046,7 +2055,7 @@ static void *cap_main(void *arg)
 {
     struct vq_dev dev;
     struct mic_state m;
-    int open = 0, silent_blocks = 0, peaks[VQ_CAPTURE_VOICES] = {0, 0, 0, 0};
+    int open = 0, silent_blocks = 0, back_blocks = 0, peaks[VQ_CAPTURE_VOICES] = {0, 0, 0, 0};
     uint64_t retry_at = 0, next_tick = 0, last_data = 0;
     int16_t *raw = malloc(16384), *mono = malloc(16384 / VQ_CAPTURE_VOICES);
     (void)arg;
@@ -2089,27 +2098,46 @@ static void *cap_main(void *arg)
             if (frames > 0) {
                 int bp[VQ_CAPTURE_VOICES], best = 0;
                 last_data = now;
+                live = g_v.out[VQ_OUT_SDS].conn;
                 for (v = 0; v < VQ_CAPTURE_VOICES; v++) {
                     vq_take_voice(raw, frames, VQ_CAPTURE_VOICES, v, mono);
                     int p = vq_peak(mono, frames);
-                    if (p > peaks[v])
+                    if (live && g_v.mic_open && p > peaks[v])
                         peaks[v] = p;
                     bp[v] = p;
                     if (bp[v] > bp[best])
                         best = v;
                 }
-                if (bp[g_cap_voice] == 0 && bp[best] > 0) {
-                    if (++silent_blocks >= CAP_SWITCH_BLOCKS) {
-                        LOGW(TAG, "FACBMIC voice %d gives only zeros, voice %d does not (peak %d): voice %d is sent from now",
-                             g_cap_voice, best, bp[best], best);
-                        g_cap_voice = best;
+                /* Only evaluate auto-switching during an active uplink under 0x31. When 0x31 is
+                 * released, the speech voice drops to zeros while other voices can keep residual
+                 * 1-LSB samples or playback leakage. */
+                if (live && g_v.mic_open) {
+                    if (g_cap_voice != VQ_CAPTURE_VOICE && bp[VQ_CAPTURE_VOICE] >= CAP_SWITCH_PEAK) {
                         silent_blocks = 0;
+                        if (++back_blocks >= CAP_SWITCH_BLOCKS) {
+                            LOGW(TAG, "FACBMIC voice %d active again (peak %d): switching back from voice %d",
+                                 VQ_CAPTURE_VOICE, bp[VQ_CAPTURE_VOICE], g_cap_voice);
+                            g_cap_voice = VQ_CAPTURE_VOICE;
+                            back_blocks = 0;
+                        }
+                    } else {
+                        back_blocks = 0;
+                        if (bp[g_cap_voice] == 0 && bp[best] >= CAP_SWITCH_PEAK) {
+                            if (++silent_blocks >= CAP_SWITCH_BLOCKS) {
+                                LOGW(TAG, "FACBMIC voice %d gives only zeros, voice %d does not (peak %d): voice %d is sent from now",
+                                     g_cap_voice, best, bp[best], best);
+                                g_cap_voice = best;
+                                silent_blocks = 0;
+                            }
+                        } else {
+                            silent_blocks = 0;
+                        }
                     }
-                } else if (bp[g_cap_voice] > 0) {
+                } else {
                     silent_blocks = 0;
+                    back_blocks = 0;
                 }
                 vq_take_voice(raw, frames, VQ_CAPTURE_VOICES, g_cap_voice, mono);
-                live = g_v.out[VQ_OUT_SDS].conn;
                 {
                     /* The block ends where what is still queued in the device begins. */
                     int q = g_dev_ops->queued(&dev);
@@ -2136,13 +2164,16 @@ static void *cap_main(void *arg)
         } else {
             if (m.active) {
                 mic_stats(&m, peaks, open);
+                memset(peaks, 0, sizeof(peaks));
                 mic_feed(&m, mono, 0, 0, 0);   /* logs the end of the uplink */
             }
             sleep_ms(50);
             continue;
         }
-        if (m.active && !g_v.mic_open)
+        if (m.active && !g_v.mic_open) {
             mic_stats(&m, peaks, open);     /* the whole uplink, also a short one */
+            memset(peaks, 0, sizeof(peaks));
+        }
         if (frames > 0)
             mic_feed(&m, mono, frames, live, slot);
         if (m.active && now >= m.stats_at) {
@@ -2178,6 +2209,7 @@ int voice_start(void)
     }
     g_v.mic_open = 0;
     g_v.capture_want = 0;
+    g_cap_voice = VQ_CAPTURE_VOICE;
 #ifdef __QNX__
     g_diag_done = 0;
 #endif

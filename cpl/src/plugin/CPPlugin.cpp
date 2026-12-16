@@ -296,7 +296,7 @@ static void capture_hmi_pu() {
     static const unsigned long kPuAddrs[] = {
         0x08d5c528UL, /* 9283417A (E9x) */
         0x08d5b544UL, /* B1107-501-1121A */
-        0x08d5c930UL, /* B1107-501-1123S (F30) */
+        0x08d5c930UL, /* B1107-501-1123S (F30), B1107-501-1123Q (Build 41) */
         0x08d330f8UL, /* B1103-500-1048A (C16A) */
         0x08d5b568UL, /* B1107-501-1123B (F10) */
         0x08c5c818UL, /* B1009-500-1019C */
@@ -312,6 +312,7 @@ static void capture_hmi_pu() {
         0x08c5c454UL, /* B1009-500-1023AJ */
         0x08c5b7c4UL, /* B1009-500-1023B */
         0x08d5be30UL, /* B1107-501-1123I */
+        0x08aa2d50UL, /* B1003-500-0947B */
     };
     typedef void* (*CurPuFn)();
     for (unsigned i = 0; i < sizeof kPuAddrs / sizeof kPuAddrs[0]; ++i) {

@@ -374,6 +374,27 @@ int airplay_cluster_show(struct airplay_server *server, const char *url);
 int airplay_view_area(struct airplay_server *server, int index);
 /* Remembered and sent as soon as the event channel is up. */
 int airplay_set_night_mode(struct airplay_server *server, bool night);
+/* Takes (take=true) or untakes (take=false) CarPlay's main screen via a
+ * changeModes command without closing the session. Untake alone: the phone
+ * takes the screen back the next time it asks for it (airplay_screen_back asks). */
+int airplay_take_screen(struct airplay_server *server, bool take, const char *reason);
+/* 1 if the current CarPlay session has an open main screen stream, else 0. */
+int airplay_screen_active(struct airplay_server *server);
+
+/*
+ * Gives Main Screen back after screen mirroring until the phone sets CarPlay's
+ * main screen stream (110) up again, in a thread of its own (returns at once):
+ * a wait of 2.5 s (the phone ignores it sooner), then Take, Untake and
+ * requestUI and a wait for that SETUP; once more if none came. Nothing is done when the main screen stream is already open. Logged as
+ * "screen back: ...". Returns 0 if started, 1 if not needed, -1 on error.
+ */
+int airplay_screen_back(struct airplay_server *server);
+/* Stops a running airplay_screen_back (e.g. a new mirroring session takes the
+ * screen) and waits for its thread. */
+void airplay_screen_back_cancel(struct airplay_server *server);
+/* 1 from airplay_screen_back starting its thread until that thread ends (the
+ * screen stream set up again, every attempt made, or stopped), else 0. */
+int airplay_screen_back_running(struct airplay_server *server);
 
 /*
  * Microphone uplink, valid between mic_open and mic_close. payload is one

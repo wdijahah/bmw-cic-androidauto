@@ -213,10 +213,9 @@ void iap2_build_identification(struct iap2_buf *b, const struct iap2_wireless_co
     group = iap2_group_begin(b, 24); /* WirelessCarPlayTransport */
     iap2_put_u16(b, 0, 1);           /* componentID */
     iap2_put_string(b, 1, c->ssid);  /* SSID */
-    iap2_put_void(b, 2);             /* isSupported */
+    iap2_put_void(b, 2);             /* TransportSupportsiAP2Connection */
     iap2_put_u16(b, 3, 1);           /* transportIdentifier */
-    iap2_put_void(b, 4);             /* isAvailable */
-    iap2_put_void(b, 5);             /* isEnabled */
+    iap2_put_void(b, 4);             /* TransportSupportsCarPlay (omit 5 = TransportSupportsThemeAssets / Ultra) */
     iap2_group_end(b, group);
 
     put_components(b, c->name, with_location);

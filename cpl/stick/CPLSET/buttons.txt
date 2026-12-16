@@ -1,0 +1,52 @@
+# CarPlay button mappings (copied to /mnt/hbdebug/cpl/buttons.txt on install).
+# Format: <button>=<action> (case-insensitive; lines starting with # are comments).
+# Omitted buttons keep their defaults. Invalid lines are logged and ignored.
+#
+# Buttons:
+#   menu       iDrive MENU hardkey (while CarPlay is shown)
+#   option     iDrive OPTION hardkey (while CarPlay is shown)
+#   media      iDrive CD / MEDIA hardkey (while CarPlay is shown)
+#   radio      iDrive RADIO hardkey (while CarPlay is shown)
+#   tel        iDrive TEL hardkey (while CarPlay is shown)
+#   nav        iDrive NAV hardkey (while CarPlay is shown)
+#   mfl_voice  Steering-wheel voice / PTT button
+#   mfl_tel    Steering-wheel telephone button
+#   mfl_skip   Steering-wheel track skip buttons (actions: skip, stock)
+#   panel_skip Center-stack |<< >>| skip buttons (actions: skip, stock)
+#   mfl_wheel       Steering-wheel scroll wheel turned, F-series (actions: skip, stock)
+#   mfl_wheel_press Steering-wheel scroll wheel short push (any single-button action)
+#
+# Actions (for single buttons):
+#   stock        Pass through to stock BMW CIC
+#   home         CarPlay Home
+#   select       CarPlay Select (the knob's push)
+#   back         CarPlay Back
+#   cic_home     Leave CarPlay display to CIC Main Menu (keeps background audio)
+#   maps         Open CarPlay Maps
+#   now_playing  Open CarPlay Now Playing
+#   phone        Open CarPlay Phone
+#   music        Open CarPlay Music
+#   siri         Activate Siri
+#   play_pause   Toggle media Play / Pause
+#   play         Media Play
+#   pause        Media Pause
+#   next         Next track
+#   prev         Previous track
+#   call         Answer ringing / end active call (even when hidden), else CarPlay Phone
+#   call_only    Answer ringing / end active call, else pass through to stock BMW phone
+#   call_accept  Answer call (Telephony Hook Switch)
+#   call_end     End call (Telephony Drop)
+#   mute         Mute call microphone
+
+menu=home
+option=cic_home
+media=now_playing
+radio=stock
+tel=phone
+nav=maps
+mfl_voice=siri
+mfl_tel=call
+mfl_skip=skip
+panel_skip=skip
+mfl_wheel=skip
+mfl_wheel_press=play_pause

@@ -36,6 +36,9 @@
 #define STOP_PLAY_MS 300              /* dra_out_stop: at most this much of the FIFO is still played */
 #define CLOSE_PLAY_OUT_MS 500         /* end of stream wait in dra300_pcm_close */
 #define WRITER_PRIO 13                /* cicaalive's main loop runs at 13 (rtprio.txt) */
+#define QUIET_PEAK 64                 /* media peaking under this (of 32767, about -54 dBFS) counts as silent */
+#define QUIET_LOG_MS 400              /* quiet media this long is logged, and its end: tells a silence in the
+                                       * phone's music apart from one the car makes (prompts, connections) */
 
 /* ---------------- time, backend ---------------- */
 
@@ -143,6 +146,8 @@ struct dra_out {
     int query_misses;
     int stall_logged;
     uint64_t stall_us;
+    uint64_t quiet_frames;           /* media frames in a row under QUIET_PEAK (underrun silence not counted) */
+    int quiet_logged;
 };
 
 static uint32_t ms_frames(int ms) { return (uint32_t)ms * (DRA_RATE / 1000u); }
@@ -390,6 +395,32 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
     return DRA_PACK_FRAMES;
 }
 
+/* d->lock held: a whole pack of media. A run of it under QUIET_PEAK is logged once it reaches QUIET_LOG_MS, and
+ * again when sound comes back, at the time the pack goes to decoder 3 (heard after the DSP's queue). */
+static void quiet_track(struct dra_out *d, const int16_t *out)
+{
+    int peak = 0;
+    uint32_t i;
+    for (i = 0; i < 2u * DRA_PACK_FRAMES; i++) {
+        int v = out[i] < 0 ? -(int)out[i] : out[i];
+        if (v > peak)
+            peak = v;
+    }
+    if (peak < QUIET_PEAK) {
+        d->quiet_frames += DRA_PACK_FRAMES;
+        if (!d->quiet_logged && d->quiet_frames >= ms_frames(QUIET_LOG_MS)) {
+            d->quiet_logged = 1;
+            LOGI(TAG, "media quiet: the phone's music has peaked under %d for %lu ms", QUIET_PEAK,
+                 frames_ms(d->quiet_frames));
+        }
+        return;
+    }
+    if (d->quiet_logged)
+        LOGI(TAG, "media sound again after %lu ms quiet (peak %d)", frames_ms(d->quiet_frames), peak);
+    d->quiet_frames = 0;
+    d->quiet_logged = 0;
+}
+
 /* One pack of output: media (or silence). */
 static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
 {
@@ -404,6 +435,8 @@ static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
     if (gm < DRA_PACK_FRAMES) {
         d->silence_frames += DRA_PACK_FRAMES - gm;
         d->silence_p += DRA_PACK_FRAMES - gm;
+    } else {
+        quiet_track(d, out);
     }
 }
 

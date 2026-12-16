@@ -60,7 +60,7 @@ void c64avc_dpb_init(c64avc_dec_t *dec)
 
     /*
      * Carve C64AVC_MAX_DPB (5) padded frames + cold SPS/PPS tables + RBSP buffer.
-     * Use full C64AVC_MAX_HEIGHT (576) whenever SDRAM fits 5 frames + headers + 256 KB RBSP;
+     * Use full C64AVC_MAX_HEIGHT (720) whenever SDRAM fits 5 frames + headers + 256 KB RBSP;
      * otherwise size frame height down (multiple of 16) so 6 MiB SDRAM_MIN never overflows.
      */
     alloc_h = C64AVC_MAX_HEIGHT;
@@ -78,11 +78,13 @@ void c64avc_dpb_init(c64avc_dec_t *dec)
             dec->pps = NULL;
             dec->rbsp_buf = NULL;
             dec->rbsp_cap = 0u;
+            dpb->alloc_mb_h = 0u;
             c64avc_dpb_reset(dec);
             return;
         }
         alloc_h -= 16u;
     }
+    dpb->alloc_mb_h = (uint8_t)(alloc_h / 16u);
 
     for (i = 0u; i < C64AVC_MAX_DPB; i++) {
         c64avc_dpb_pic_t *p = &dpb->pics[i];

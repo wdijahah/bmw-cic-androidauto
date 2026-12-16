@@ -22,7 +22,7 @@
 #define LWIP_TCPIP_CORE_LOCKING_INPUT   0
 #define TCPIP_THREAD_NAME               "lwip"
 #define TCPIP_THREAD_STACKSIZE          0   /* sys_arch: the OS default */
-#define TCPIP_THREAD_PRIO               0
+#define TCPIP_THREAD_PRIO               13  /* QNX: above HmiMain prio-12 UI threads, below Root (14) */
 #define TCPIP_MBOX_SIZE                 256
 #define DEFAULT_THREAD_STACKSIZE        0
 #define LWIP_TIMERS                     1

@@ -24,7 +24,8 @@ typedef struct {
     uint32_t magic, size;
     volatile uint32_t wpos, rpos;     /* byte offsets in data[]; rpos is the reader's */
     volatile uint32_t reader_pid;     /* set by cicaalive while attached, 0 when gone */
-    volatile uint32_t want_idr;       /* reader asks the producer for a fresh IDR */
+    volatile uint32_t want_idr;       /* reader asks the producer for a fresh IDR: 1 references lost, 2 behind
+                                       * (dsp_hooks.h KEY_FRAME_*); any other non-zero value counts as 1 */
     volatile uint32_t cfg_gen, cfg_len;
     volatile uint32_t frames_in, frames_drop, width, height;
     uint8_t cfg[DSP_VRING_CFGMAX];    /* avcC */
