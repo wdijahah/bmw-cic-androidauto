@@ -62,7 +62,8 @@ enum CplButtonAction {
     CPL_ACT_MUTE = 18,       /* HID Telephony Phone Mute */
     CPL_ACT_SKIP = 19,       /* 2-way track skip (mfl_skip / panel_skip / mfl_wheel only) */
     CPL_ACT_SELECT = 20,     /* CarPlay Select (the knob's push, down/up) */
-    CPL_ACT_COUNT = 21
+    CPL_ACT_SKIP_INV = 21,   /* 2-way track skip, inverted direction (mfl_skip / panel_skip / mfl_wheel only) */
+    CPL_ACT_COUNT = 22
 };
 
 enum CplButtonParseErr {
@@ -133,7 +134,7 @@ static const char* cpl_action_name(int act) {
         "siri",
         "play_pause", "play", "pause", "next", "prev",
         "call", "call_only", "call_accept", "call_end", "mute",
-        "skip", "select"
+        "skip", "select", "skip_inv"
     };
     return (act >= 0 && act < CPL_ACT_COUNT) ? kNames[act] : "?";
 }
@@ -151,7 +152,7 @@ static int cpl_button_from_tui_key(unsigned key) {
     }
 }
 
-/* Buttons that take a direction (next / previous) rather than one action: skip or stock only. */
+/* Buttons that take a direction (next / previous) rather than one action: skip, skip_inv or stock only. */
 static int cpl_button_is_skip_pair(int btn) {
     return btn == CPL_BTN_MFL_SKIP || btn == CPL_BTN_PANEL_SKIP || btn == CPL_BTN_MFL_WHEEL;
 }
@@ -159,9 +160,9 @@ static int cpl_button_is_skip_pair(int btn) {
 static int cpl_button_action_valid(int btn, int act) {
     if (btn < 0 || btn >= CPL_BTN_COUNT || act < 0 || act >= CPL_ACT_COUNT) return 0;
     if (cpl_button_is_skip_pair(btn)) {
-        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP;
+        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP || act == CPL_ACT_SKIP_INV;
     }
-    return act != CPL_ACT_SKIP;
+    return act != CPL_ACT_SKIP && act != CPL_ACT_SKIP_INV;
 }
 
 static int cpl_button_parse_id(const char* s, unsigned len) {
@@ -205,6 +206,8 @@ static int cpl_button_parse_action(const char* s, unsigned len) {
     if (cpl_btn_eq_ci(s, len, "call_end")) return CPL_ACT_CALL_END;
     if (cpl_btn_eq_ci(s, len, "mute")) return CPL_ACT_MUTE;
     if (cpl_btn_eq_ci(s, len, "skip")) return CPL_ACT_SKIP;
+    if (cpl_btn_eq_ci(s, len, "skip_inv") || cpl_btn_eq_ci(s, len, "skip_rev") ||
+        cpl_btn_eq_ci(s, len, "skip_inverted")) return CPL_ACT_SKIP_INV;
     if (cpl_btn_eq_ci(s, len, "select")) return CPL_ACT_SELECT;
     return -1;
 }

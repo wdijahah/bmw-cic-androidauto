@@ -2825,7 +2825,8 @@ static void clog_btn_action(const char* src, const char* act_name, const char* e
 
 static int key_hook(int which, void* self, void* msg) {
     KeyQuiet* q = &g_kq[which];
-    int on = btn_cfg()->action[which == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP] == CPL_ACT_SKIP;
+    int kact = (int)btn_cfg()->action[which == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP];
+    int on = kact == CPL_ACT_SKIP || kact == CPL_ACT_SKIP_INV;
     QuietInst* in = on && *((const unsigned char*)msg + 8) == 12 ? key_quiet_inst(q, self) : 0;
     int ours = key_quiet_take(q, in, cp_is_source());
     int rc = ours ? key_quiet_decode(q, self, msg) : ((MsgHandler)g_kh[which].orig)(self, msg);
@@ -2837,7 +2838,7 @@ static int key_hook(int which, void* self, void* msg) {
         char t[64]; unsigned n = put_str(t, 0, g_kh[which].tag); n = put_str(t, n, ours ? " (CarPlay's)" : " (BMW's)");
         t[n] = 0; clog_val(t, v);
     }
-    if (which == 1 && (v == 1 || v == 2)) v = 3 - v;      /* panel: 1 = previous, 2 = next */
+    if (((which == 1) ^ (kact == CPL_ACT_SKIP_INV)) && (v == 1 || v == 2)) v = 3 - v;
     if (ours) key_forward(v);
     else if (v == 0 && g_key_held) key_forward(0);         /* a press we sent is let go however it ends */
     return rc;
@@ -2849,7 +2850,7 @@ static int key_hook_panel(void* self, void* msg) { return key_hook(1, self, msg)
 /* mfl_roller.h: the proxies, their values and the checks. F-series wheels have it in place of the search keys. While 0x80
  * (AUX IN) is the source the cluster says "AUX active. Steer. wheel switch controls inactive!", as with any AUX source,
  * but the head unit still gets its messages. Down is next, as in a track list.
- * Turn (mfl_wheel=skip): one next / previous a flick, while 0x80 is ours and listed, no Siri or call sound is on, and
+ * Turn (mfl_wheel=skip / skip_inv): one next / previous a flick, while 0x80 is ours and listed, no Siri or call sound is on, and
  * no skip key is held. Push (mfl_wheel_press): a short push is a tap of its action on the release; a media action
  * (play_pause, play, pause, next, prev) is gated as the turn is, any other as on the other steering-wheel buttons
  * (mfl_btn_take). While that gate is open the wheel is CarPlay's alone: the message is decoded without HmiMain's
@@ -2883,6 +2884,10 @@ static int roller_hook(int push, void* self, void* msg) {
     if (g_rol_q[push].valid) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
     unsigned long now = (unsigned long)mono_ms();
     int act = push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
+    if (!push && btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_SKIP_INV) {
+        if (act == ROLLER_NEXT) act = ROLLER_PREVIOUS;
+        else if (act == ROLLER_PREVIOUS) act = ROLLER_NEXT;
+    }
     if (g_logs && g_rol_logged < 400) {
         char t[128]; unsigned n = put_str(t, 0, push ? "KEY roller push=" : "KEY roller turn="); n = put_int(t, n, raw);
         n = put_str(t, n, " proxy="); n = put_hex(t, n, (unsigned long)self);
@@ -3778,7 +3783,8 @@ static void keys_install() {
     for (int k = 0; k < 2; ++k) {
         KeyHook& h = g_kh[k];
         if (h.slot) continue;
-        if (btn_cfg()->action[k == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP] != CPL_ACT_SKIP) {
+        int kact = (int)btn_cfg()->action[k == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP];
+        if (kact != CPL_ACT_SKIP && kact != CPL_ACT_SKIP_INV) {
             clog(k ? "keys panel hook disabled by config (stock)" : "keys mfl hook disabled by config (stock)");
             continue;
         }
