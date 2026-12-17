@@ -13,9 +13,9 @@
 #   mfl_tel    Steering-wheel telephone button
 #   mfl_skip   Steering-wheel track skip buttons (actions: skip, stock)
 #   panel_skip Center-stack |<< >>| skip buttons (actions: skip, stock)
-#   mfl_wheel       Steering-wheel scroll wheel turned, F-series (actions: skip, skip_inv, stock)
-#                   (skip: down = next / up = prev; skip_inv, skip_rev or skip_inverted: inverted, up = next / down = prev)
+#   mfl_wheel       Steering-wheel scroll wheel turned, F-series (actions: skip, stock)
 #   mfl_wheel_press Steering-wheel scroll wheel short push (any single-button action)
+#   mfl_wheel_inverted  Scroll wheel direction: 0 = down is next / up is prev (default), 1 = up is next / down is prev
 #
 # Actions (for single buttons):
 #   stock        Pass through to stock BMW CIC
@@ -51,3 +51,4 @@ mfl_skip=skip
 panel_skip=skip
 mfl_wheel=skip
 mfl_wheel_press=play_pause
+mfl_wheel_inverted=0

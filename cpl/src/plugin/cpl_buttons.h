@@ -19,6 +19,7 @@
  *   panel_skip=skip
  *   mfl_wheel=skip
  *   mfl_wheel_press=play_pause
+ *   mfl_wheel_inverted=0   (1: scroll wheel up = next, down = previous)
  *
  * Missing entries keep their defaults. Invalid lines are reported via the optional
  * error callback without aborting parsing of valid lines. */
@@ -62,8 +63,7 @@ enum CplButtonAction {
     CPL_ACT_MUTE = 18,       /* HID Telephony Phone Mute */
     CPL_ACT_SKIP = 19,       /* 2-way track skip (mfl_skip / panel_skip / mfl_wheel only) */
     CPL_ACT_SELECT = 20,     /* CarPlay Select (the knob's push, down/up) */
-    CPL_ACT_SKIP_INV = 21,   /* 2-way track skip, inverted: up = next (mfl_wheel only) */
-    CPL_ACT_COUNT = 22
+    CPL_ACT_COUNT = 21
 };
 
 enum CplButtonParseErr {
@@ -76,6 +76,7 @@ enum CplButtonParseErr {
 
 struct CplButtonConfig {
     unsigned char action[CPL_BTN_COUNT];
+    unsigned char mfl_wheel_inverted;  /* 0: down = next (default), 1: up = next */
 };
 
 struct CplButtonParseStats {
@@ -116,6 +117,7 @@ static void cpl_buttons_defaults(struct CplButtonConfig* cfg) {
     cfg->action[CPL_BTN_PANEL_SKIP] = CPL_ACT_SKIP;
     cfg->action[CPL_BTN_MFL_WHEEL] = CPL_ACT_SKIP;
     cfg->action[CPL_BTN_MFL_WHEEL_PRESS] = CPL_ACT_PLAY_PAUSE;
+    cfg->mfl_wheel_inverted = 0;
 }
 
 static const char* cpl_button_name(int btn) {
@@ -134,7 +136,7 @@ static const char* cpl_action_name(int act) {
         "siri",
         "play_pause", "play", "pause", "next", "prev",
         "call", "call_only", "call_accept", "call_end", "mute",
-        "skip", "select", "skip_inv"
+        "skip", "select"
     };
     return (act >= 0 && act < CPL_ACT_COUNT) ? kNames[act] : "?";
 }
@@ -152,8 +154,7 @@ static int cpl_button_from_tui_key(unsigned key) {
     }
 }
 
-/* Buttons that take a direction (next / previous) rather than one action: skip or stock only (mfl_wheel also skip_inv:
-   the skip keys have their arrows printed on them, the scroll wheel does not). */
+/* Buttons that take a direction (next / previous) rather than one action: skip or stock only. */
 static int cpl_button_is_skip_pair(int btn) {
     return btn == CPL_BTN_MFL_SKIP || btn == CPL_BTN_PANEL_SKIP || btn == CPL_BTN_MFL_WHEEL;
 }
@@ -161,10 +162,9 @@ static int cpl_button_is_skip_pair(int btn) {
 static int cpl_button_action_valid(int btn, int act) {
     if (btn < 0 || btn >= CPL_BTN_COUNT || act < 0 || act >= CPL_ACT_COUNT) return 0;
     if (cpl_button_is_skip_pair(btn)) {
-        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP ||
-               (act == CPL_ACT_SKIP_INV && btn == CPL_BTN_MFL_WHEEL);
+        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP;
     }
-    return act != CPL_ACT_SKIP && act != CPL_ACT_SKIP_INV;
+    return act != CPL_ACT_SKIP;
 }
 
 static int cpl_button_parse_id(const char* s, unsigned len) {
@@ -208,8 +208,6 @@ static int cpl_button_parse_action(const char* s, unsigned len) {
     if (cpl_btn_eq_ci(s, len, "call_end")) return CPL_ACT_CALL_END;
     if (cpl_btn_eq_ci(s, len, "mute")) return CPL_ACT_MUTE;
     if (cpl_btn_eq_ci(s, len, "skip")) return CPL_ACT_SKIP;
-    if (cpl_btn_eq_ci(s, len, "skip_inv") || cpl_btn_eq_ci(s, len, "skip_rev") ||
-        cpl_btn_eq_ci(s, len, "skip_inverted")) return CPL_ACT_SKIP_INV;
     if (cpl_btn_eq_ci(s, len, "select")) return CPL_ACT_SELECT;
     return -1;
 }
@@ -304,6 +302,21 @@ static void cpl_buttons_parse(const char* buf, unsigned len, struct CplButtonCon
                 cpl_btn_copy_tok(vbuf, sizeof vbuf, buf + v0, v1 - v0);
                 on_err(err_ctx, line_no, CPL_BTN_ERR_SYNTAX, kbuf, vbuf);
             }
+            continue;
+        }
+        if (cpl_btn_eq_ci(buf + k0, k1 - k0, "mfl_wheel_inverted")) {
+            int on = cpl_btn_eq_ci(buf + v0, v1 - v0, "1");
+            if (!on && !cpl_btn_eq_ci(buf + v0, v1 - v0, "0")) {
+                if (stats) ++stats->errors;
+                if (on_err) {
+                    cpl_btn_copy_tok(kbuf, sizeof kbuf, buf + k0, k1 - k0);
+                    cpl_btn_copy_tok(vbuf, sizeof vbuf, buf + v0, v1 - v0);
+                    on_err(err_ctx, line_no, CPL_BTN_ERR_ACTION, kbuf, vbuf);
+                }
+                continue;
+            }
+            cfg->mfl_wheel_inverted = (unsigned char)on;
+            if (stats) ++stats->applied;
             continue;
         }
         btn = cpl_button_parse_id(buf + k0, k1 - k0);
