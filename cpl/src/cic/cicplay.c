@@ -1663,8 +1663,6 @@ static void *worker(void *arg)
      * (declaring touch alongside knob causes directional pushes to pan maps instead of moving focus). */
     ac.knob_primary = true;
     LOGI(TAG, "display offered knob-only (features knobs, no touchscreen)");
-    /* The screen's corners black, drawn by iOS: with it on, its wallpaper shows in them. */
-    ac.draw_ui_outside_safe_area = false;
     {
         FILE *f = fopen(CPL_DRIVE_TXT, "r");
         int v = 0;

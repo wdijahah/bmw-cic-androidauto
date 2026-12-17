@@ -308,15 +308,14 @@ static int clamp(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static struct ap_pl *area(const struct airplay_view_area *a, bool safe, bool draw_outside)
+static struct ap_pl *area(const struct airplay_view_area *a, bool draw_outside)
 {
     struct ap_pl *d = ap_pl_dict();
     ap_pl_set(d, "widthPixels", ap_pl_uint((uint64_t)a->width));
     ap_pl_set(d, "heightPixels", ap_pl_uint((uint64_t)a->height));
     ap_pl_set(d, "originXPixels", ap_pl_uint((uint64_t)a->x));
     ap_pl_set(d, "originYPixels", ap_pl_uint((uint64_t)a->y));
-    if (safe)
-        ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(draw_outside));
+    ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(draw_outside));
     return d;
 }
 
@@ -330,7 +329,6 @@ struct display_desc {
     const char *initial_url; /* what the phone draws there, or NULL */
     const struct airplay_view_area *areas; /* NULL/0: one, the whole display */
     int area_count, initial_area;
-    bool draw_outside_safe; /* drawUIOutsideSafeArea of the safe areas */
 };
 
 static struct ap_pl *display(const struct display_desc *dd)
@@ -362,8 +360,9 @@ static struct ap_pl *display(const struct display_desc *dd)
     struct ap_pl *areas = ap_pl_array();
     for (int i = 0; i < count; i++) {
         const struct airplay_view_area *a = dd->area_count > 0 ? &dd->areas[i] : &whole;
-        struct ap_pl *view = area(a, false, false);
-        ap_pl_set(view, "safeArea", area(a, true, dd->draw_outside_safe));
+        struct ap_pl *view = area(a, false);
+        /* false: iOS draws black behind the rounded corners of its UI; true showed its wallpaper there. */
+        ap_pl_set(view, "safeArea", area(a, false));
         ap_pl_append(areas, view);
     }
     ap_pl_set(d, "viewAreas", areas);
@@ -391,7 +390,6 @@ static struct ap_pl *main_display(const struct airplay_config *cfg)
         .areas = cfg->view_areas,
         .area_count = cfg->view_area_count,
         .initial_area = cfg->initial_view_area,
-        .draw_outside_safe = cfg->draw_ui_outside_safe_area,
     };
     return display(&dd);
 }
@@ -409,7 +407,6 @@ static struct ap_pl *cluster_display(const struct airplay_config *cfg)
         .height_mm = cfg->cluster_height_mm,
         .fps = 30,
         .initial_url = cfg->cluster_url,
-        .draw_outside_safe = cfg->draw_ui_outside_safe_area,
     };
     return display(&dd);
 }
