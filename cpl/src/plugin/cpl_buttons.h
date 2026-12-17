@@ -62,7 +62,7 @@ enum CplButtonAction {
     CPL_ACT_MUTE = 18,       /* HID Telephony Phone Mute */
     CPL_ACT_SKIP = 19,       /* 2-way track skip (mfl_skip / panel_skip / mfl_wheel only) */
     CPL_ACT_SELECT = 20,     /* CarPlay Select (the knob's push, down/up) */
-    CPL_ACT_SKIP_INV = 21,   /* 2-way track skip, inverted direction (mfl_skip / panel_skip / mfl_wheel only) */
+    CPL_ACT_SKIP_INV = 21,   /* 2-way track skip, inverted: up = next (mfl_wheel only) */
     CPL_ACT_COUNT = 22
 };
 
@@ -152,7 +152,8 @@ static int cpl_button_from_tui_key(unsigned key) {
     }
 }
 
-/* Buttons that take a direction (next / previous) rather than one action: skip, skip_inv or stock only. */
+/* Buttons that take a direction (next / previous) rather than one action: skip or stock only (mfl_wheel also skip_inv:
+   the skip keys have their arrows printed on them, the scroll wheel does not). */
 static int cpl_button_is_skip_pair(int btn) {
     return btn == CPL_BTN_MFL_SKIP || btn == CPL_BTN_PANEL_SKIP || btn == CPL_BTN_MFL_WHEEL;
 }
@@ -160,7 +161,8 @@ static int cpl_button_is_skip_pair(int btn) {
 static int cpl_button_action_valid(int btn, int act) {
     if (btn < 0 || btn >= CPL_BTN_COUNT || act < 0 || act >= CPL_ACT_COUNT) return 0;
     if (cpl_button_is_skip_pair(btn)) {
-        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP || act == CPL_ACT_SKIP_INV;
+        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP ||
+               (act == CPL_ACT_SKIP_INV && btn == CPL_BTN_MFL_WHEEL);
     }
     return act != CPL_ACT_SKIP && act != CPL_ACT_SKIP_INV;
 }

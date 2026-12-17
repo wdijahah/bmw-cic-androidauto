@@ -2825,8 +2825,7 @@ static void clog_btn_action(const char* src, const char* act_name, const char* e
 
 static int key_hook(int which, void* self, void* msg) {
     KeyQuiet* q = &g_kq[which];
-    int kact = (int)btn_cfg()->action[which == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP];
-    int on = kact == CPL_ACT_SKIP || kact == CPL_ACT_SKIP_INV;
+    int on = btn_cfg()->action[which == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP] == CPL_ACT_SKIP;
     QuietInst* in = on && *((const unsigned char*)msg + 8) == 12 ? key_quiet_inst(q, self) : 0;
     int ours = key_quiet_take(q, in, cp_is_source());
     int rc = ours ? key_quiet_decode(q, self, msg) : ((MsgHandler)g_kh[which].orig)(self, msg);
@@ -2838,9 +2837,7 @@ static int key_hook(int which, void* self, void* msg) {
         char t[64]; unsigned n = put_str(t, 0, g_kh[which].tag); n = put_str(t, n, ours ? " (CarPlay's)" : " (BMW's)");
         t[n] = 0; clog_val(t, v);
     }
-    /* key_forward: 1 = next, 2 = previous. mfl gives that already, panel the other way (1 = previous, 2 = next);
-       skip_inv flips either, so swap when exactly one of the two holds. */
-    if (((which == 1) ^ (kact == CPL_ACT_SKIP_INV)) && (v == 1 || v == 2)) v = 3 - v;
+    if (which == 1 && (v == 1 || v == 2)) v = 3 - v;      /* panel: 1 = previous, 2 = next */
     if (ours) key_forward(v);
     else if (v == 0 && g_key_held) key_forward(0);         /* a press we sent is let go however it ends */
     return rc;
@@ -3785,8 +3782,7 @@ static void keys_install() {
     for (int k = 0; k < 2; ++k) {
         KeyHook& h = g_kh[k];
         if (h.slot) continue;
-        int kact = (int)btn_cfg()->action[k == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP];
-        if (kact != CPL_ACT_SKIP && kact != CPL_ACT_SKIP_INV) {
+        if (btn_cfg()->action[k == 0 ? CPL_BTN_MFL_SKIP : CPL_BTN_PANEL_SKIP] != CPL_ACT_SKIP) {
             clog(k ? "keys panel hook disabled by config (stock)" : "keys mfl hook disabled by config (stock)");
             continue;
         }
