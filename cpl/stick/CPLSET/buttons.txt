@@ -14,7 +14,7 @@
 #   mfl_skip   Steering-wheel track skip buttons (actions: skip, skip_inv, stock)
 #   panel_skip Center-stack |<< >>| skip buttons (actions: skip, skip_inv, stock)
 #   mfl_wheel       Steering-wheel scroll wheel turned, F-series (actions: skip, skip_inv, stock)
-#                   (skip: down = next / up = prev; skip_inv or skip_rev: inverted, up = next / down = prev)
+#                   (skip: down = next / up = prev; skip_inv, skip_rev or skip_inverted: inverted, up = next / down = prev)
 #   mfl_wheel_press Steering-wheel scroll wheel short push (any single-button action)
 #
 # Actions (for single buttons):
