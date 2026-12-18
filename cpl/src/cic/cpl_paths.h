@@ -123,6 +123,7 @@
  * when it arms, a crash happened during an automatic start and auto-open stays
  * off until the Auto-open button is pressed. */
 #define CPL_AUTO_OFF CPL_DIR "/autostart.off"
+#define CPL_DARK_TXT CPL_DIR "/dark.txt" /* the choice made on the "Dark mode" page (dark_mode.h); none: never */
 #define CPL_AUTO_MARK CPL_DIR "/autostart.run"
 #define CPL_AUTO_DELAY_S                                                       \
   20 /* watcher armed at the earliest this long after plugin create */

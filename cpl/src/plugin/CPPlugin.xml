@@ -8,12 +8,23 @@
       <raAction id="387" />
       <raAction id="389" />
       <raAction id="304" />
+      <raAction id="390" />
+      <raAction id="391" />
+      <raAction id="392" />
+      <raAction id="393" />
+      <raAction id="394" />
+      <hmiAction id="404" target="30" />
       <hmiAction id="403" target="410" />
       <raAction id="411" />
     </actions>
     <models>
       <raDataModel id="382" />
       <raDataModel id="386" />
+      <raDataModel id="395" />
+      <raDataModel id="396" />
+      <raDataModel id="397" />
+      <raDataModel id="398" />
+      <raDataModel id="399" />
       <raDataModel id="440" />
       <raDataModel id="441" />
       <raDataModel id="442" />
@@ -27,9 +38,19 @@
           <button id="21" action="381" text="Connect" model="440" />
           <button id="22" action="387" text="Disconnect" model="441" />
           <button id="26" action="389" text="Auto-open" model="442" />
+          <button id="28" action="390" text="Dark mode" />
           <button id="24" action="304" text="Logging" model="443" />
           <label id="23" text="" model="382" />
           <label id="27" text="" model="386" />
+        </components>
+      </hmiState>
+      <hmiState id="30" text="Dark mode">
+        <components>
+          <button id="31" action="391" text="Never" model="395" />
+          <button id="32" action="392" text="With lights on" model="396" />
+          <button id="33" action="393" text="At night" model="397" />
+          <button id="34" action="394" text="Always" model="398" />
+          <label id="35" text="" model="399" />
         </components>
       </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
@@ -40,6 +61,7 @@
     <events>
       <actionEvent id="402" action="403" />
       <actionEvent id="406" action="303" />
+      <actionEvent id="407" action="404" />
     </events>
   </pluginApp>
 </pluginApps>

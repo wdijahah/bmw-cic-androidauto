@@ -329,6 +329,7 @@ struct display_desc {
     const char *initial_url; /* what the phone draws there, or NULL */
     const struct airplay_view_area *areas; /* NULL/0: one, the whole display */
     int area_count, initial_area;
+    bool automatic_look;
 };
 
 static struct ap_pl *display(const struct display_desc *dd)
@@ -353,6 +354,12 @@ static struct ap_pl *display(const struct display_desc *dd)
     ap_pl_set(d, "heightPhysical", ap_pl_uint((uint64_t)clamp(height_mm, 1, 2000)));
     ap_pl_set(d, "features", ap_pl_uint(dd->features));
     ap_pl_set(d, "primaryInputDevice", ap_pl_uint(dd->primary_input));
+    if (dd->automatic_look) {   /* 0 = automatic; without these iOS ignores setNightMode (ChairPlay's finding) */
+        static const char *const keys[4] = {"uiAppearanceMode", "uiAppearanceSetting", "mapAppearanceMode",
+                                            "mapAppearanceSetting"};
+        for (int i = 0; i < 4; i++)
+            ap_pl_set(d, keys[i], ap_pl_uint(0));
+    }
     /* Each view area has an equal safe area, in display coordinates like the
      * area itself (AirPlayInfoPlist.areaDict with no safe-area insets). */
     const struct airplay_view_area whole = {0, 0, w, h};
@@ -390,6 +397,7 @@ static struct ap_pl *main_display(const struct airplay_config *cfg)
         .areas = cfg->view_areas,
         .area_count = cfg->view_area_count,
         .initial_area = cfg->initial_view_area,
+        .automatic_look = cfg->automatic_look,
     };
     return display(&dd);
 }

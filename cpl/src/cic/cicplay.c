@@ -60,6 +60,7 @@
 #include "cp_mfi.h"
 #include "cpl_messages.h"
 #include "cpl_paths.h"
+#include "../plugin/dark_mode.h"
 #include "dsp_hooks.h"
 #include "file_writer.h"
 #include "input_latency.h"
@@ -1335,6 +1336,14 @@ static void send_location(const struct cpl_location *loc)
     iap2_send_location(g_iap2, nmea);
 }
 
+/* Plugin: 1 dark, 0 light. The session loop tells the phone; a later session is told at its start. */
+static volatile int g_night = -1;
+void cicplay_night(int night)
+{
+    g_night = night;
+    wake_worker();
+}
+
 /* ---------------- input queue (plugin -> phone) ---------------- */
 struct input_event {
     int kind, a, b;
@@ -1599,6 +1608,17 @@ static void *worker(void *arg)
     ac.height_px = CPL_HEIGHT;
     ac.max_fps = CPL_FPS;
     {
+        char word[16];
+        FILE *f = fopen(CPL_DARK_TXT, "r");
+        int n = f ? (int)fread(word, 1, sizeof(word), f) : 0;
+        if (f)
+            fclose(f);
+        ac.automatic_look = dark_mode_of(word, n) != DARK_NEVER;
+        if (!ac.automatic_look)
+            g_night = -1;          /* what an earlier session was told is not for this one */
+        LOGI(TAG, "dark mode: %s", ac.automatic_look ? "on" : "never");
+    }
+    {
         FILE *f = fopen(CPL_FPS_TXT, "r");
         int v = 0;
         if (f) {
@@ -1846,6 +1866,7 @@ static void *worker(void *arg)
     }
 
     struct timespec last_idr = {0, 0};
+    int night_was = -1;
     int voice_was = 0, conn_was = 0, prompt_was = 0, pconn_was = 0, il_was_active = 0;
     struct cpu_mark cpu_a;
     cpu_read(&cpu_a);
@@ -1930,6 +1951,12 @@ static void *worker(void *arg)
             pthread_mutex_unlock(&g_lock);
             status(CPL_MSG_IPHONE_NO_CONNECT);
             break;
+        }
+        int night_now = g_night;
+        if (night_now >= 0 && night_now != night_was) {
+            night_was = night_now;
+            LOGI(TAG, "night mode %d: %s", night_now,
+                 airplay_set_night_mode(airplay, night_now != 0) == 0 ? "sent" : "kept for the session's start");
         }
         int voice_now = voice_busy(), conn_now = g_voice_conn;
         if (voice_now != voice_was) {

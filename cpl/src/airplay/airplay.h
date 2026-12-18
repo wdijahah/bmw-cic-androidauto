@@ -73,6 +73,8 @@ struct airplay_config {
     int width_px, height_px;
     int width_mm, height_mm;
     int max_fps;
+    /* /info declares an automatic look of the UI and the maps, so the phone follows airplay_set_night_mode(). */
+    bool automatic_look;
     /* View areas of the main display: the rectangles the phone may be told to
      * lay its UI out in while the stream keeps the display's size (DiPlay uses
      * them for split screen). The session starts in initial_view_area; switch

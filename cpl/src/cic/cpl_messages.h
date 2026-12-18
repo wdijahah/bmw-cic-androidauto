@@ -55,6 +55,19 @@
    sizeof(CPL_MSG_AUTO_NO_USB) + sizeof(CPL_MSG_AUTO_PAUSE) +                  \
    sizeof(CPL_MSG_SET_LOG) + 1)
 
+/* ---- "Dark mode" page: its choices (the chosen one gets the mark) and the line under them ---- */
+#define CPL_MSG_DARK_NEVER "Never"
+#define CPL_MSG_DARK_LIGHTS "With lights on"
+#define CPL_MSG_DARK_NIGHT "At night"
+#define CPL_MSG_DARK_ALWAYS "Always"
+#define CPL_MSG_DARK_CHOSEN " (selected)"
+#define CPL_MSG_DARK_BEAM "Lights: "
+#define CPL_MSG_DARK_DAY "  Car: "
+#define CPL_MSG_DARK_IS_DAY "day"
+#define CPL_MSG_DARK_IS_NIGHT "night"
+#define CPL_MSG_DARK_UNKNOWN "not known"
+#define CPL_MSG_DARK_NEXT "From the next Connect"
+
 /* ---- Talking to the CIC ---- */
 #define CPL_MSG_CIC_NOT_RESPONDING_RETRY "Not responding, try again"
 #define CPL_MSG_CIC_NOT_RESPONDING "Not responding"
