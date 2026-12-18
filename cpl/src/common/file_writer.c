@@ -3,8 +3,10 @@
 #include "file_writer.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -12,6 +14,9 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+
+#define CPL_LOG_TURN_FD
+#include "log_turn.h"
 
 #define POLL_NS 20000000L
 #define CHUNK 16384u
@@ -24,6 +29,7 @@ struct cp_fw {
     size_t cap;
     volatile size_t head, tail;    /* bytes put / written, both only grow */
     volatile int quit;
+    const char *volatile limited;
     struct cp_fw_stats st;
 };
 
@@ -37,6 +43,7 @@ static unsigned long long now_us(void)
 /* Writer thread only. */
 static void drain(struct cp_fw *w)
 {
+    int wrote = 0;
     for (;;) {
         size_t n, o, done = 0;
         int err = 0;
@@ -44,8 +51,12 @@ static void drain(struct cp_fw *w)
         pthread_mutex_lock(&w->lock);
         n = w->head - w->tail;
         pthread_mutex_unlock(&w->lock);
-        if (!n)
+        if (!n) {
+            if (wrote && w->limited && !w->st.err)
+                cpl_log_turn(w->fd, w->limited);       /* all is written: at the end of a line */
             return;
+        }
+        wrote = 1;
         o = w->tail % w->cap;
         if (n > w->cap - o)
             n = w->cap - o;
@@ -117,6 +128,8 @@ struct cp_fw *cp_fw_open(int fd, size_t cap, int prio)
     }
     return w;
 }
+
+void cp_fw_limit(struct cp_fw *w, const char *path) { w->limited = path; }
 
 int cp_fw_put(struct cp_fw *w, const struct iovec *iov, int k)
 {
