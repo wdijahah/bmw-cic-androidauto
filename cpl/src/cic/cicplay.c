@@ -57,6 +57,9 @@
 #include "airplay/airplay.h"
 #include "airplay/ap_mirror.h"
 #include "cp_log.h"
+#include "../iap2/iap2_wire.h"
+#include "../iap2/iap2_filetransfer.h"
+#include "np_queue.h"
 #include "cp_mfi.h"
 #include "cpl_messages.h"
 #include "cpl_paths.h"
@@ -1170,6 +1173,246 @@ static void on_iap2_closed(void *user, enum iap2_link link, enum iap2_close_reas
     }
 }
 
+/* The track the phone plays, for the instrument cluster (cicplay_now_playing). The phone sends only what changed. */
+static pthread_mutex_t g_np_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_np_title[128], g_np_artist[128], g_np_album[128];
+static struct np_queue g_npq;                    /* g_np_lock */
+static unsigned g_np_number;                     /* goes up with every change, 0 only before the first */
+static struct { int tries, total; int32_t count; long at; } g_npask;
+
+static void np_jump_forget(void);
+static void np_clear(void)
+{
+    pthread_mutex_lock(&g_np_lock);
+    if (g_np_title[0] || g_np_artist[0])
+        g_np_number++;
+    g_np_title[0] = g_np_artist[0] = g_np_album[0] = '\0';
+    npq_clear(&g_npq);
+    memset(&g_npask, 0, sizeof(g_npask));
+    np_jump_forget();
+    pthread_mutex_unlock(&g_np_lock);
+}
+
+/* A station that an autoplay track began: for as long as it plays, the phone says entry 0 of 0, however often it is asked. It
+ * does play on in the order of the list that track was picked from (all 10 of 10 in the car, 17 Dec 2026), so that list stays:
+ * NP_LIST, *from what plays. Past its end, or if the phone does not go to its entries: NP_STEPS, the track before, this one,
+ * the next one. 0: no such station. g_np_lock. */
+enum { NP_LIST = 1, NP_STEPS = 2 };
+static struct {
+    int on, refused;                             /* refused: the phone did not go where it was asked to, this session */
+    long until;
+    char from[NPQ_TITLE], to[NPQ_TITLE];
+} g_npj;
+static void np_jump_forget(void) { memset(&g_npj, 0, sizeof(g_npj)); }
+static int np_station(int *from)
+{
+    *from = -1;
+    if (!g_npq.radio || g_npq.count >= 2 || !g_np_title[0])
+        return 0;
+    *from = npq_old(&g_npq, g_np_title);
+    return *from >= 0 && *from + 1 < g_npq.old_n && !g_npj.refused ? NP_LIST : NP_STEPS;
+}
+/* Input thread: entry i of that list was picked. What to do: 1 next, -1 previous, 2 ask for the entry, 0 nothing. */
+static int np_pick(int i, long now)
+{
+    int from, way = np_station(&from);
+    if (way == NP_STEPS)
+        return i > 1 ? 1 : i < 1 ? -1 : 0;
+    if (i == from || i < 0 || i >= g_npq.old_n)
+        return 0;
+    if (i == from + 1)
+        return 1;
+    g_npj.on = 1;
+    g_npj.until = now + 3000;
+    npq_copy(g_npj.from, (const uint8_t *)g_np_title, strlen(g_np_title), NPQ_TITLE);
+    memcpy(g_npj.to, g_npq.old[i], NPQ_TITLE);
+    return 2;
+}
+/* Worker: did it go there? 0 not known yet or nothing asked, 1 yes, -1 no (then NP_STEPS from now on). */
+static int np_jumped(long now)
+{
+    char t[NPQ_TITLE];
+    int rc = 0;
+    pthread_mutex_lock(&g_np_lock);
+    if (g_npj.on) {
+        npq_copy(t, (const uint8_t *)g_np_title, strlen(g_np_title), sizeof(t));
+        if (strcmp(t, g_npj.to) == 0)
+            rc = 1;
+        else if ((t[0] && strcmp(t, g_npj.from) != 0) || now >= g_npj.until)
+            rc = -1;
+        if (rc)
+            g_npj.on = 0;
+        if (rc < 0)
+            g_npj.refused = 1;
+    }
+    pthread_mutex_unlock(&g_np_lock);
+    return rc;
+}
+/* Worker: what to ask the phone for now. 1 the queue once more, 2 that after a stop; 0 nothing. The phone says
+ * for a while after a new album begins that there is no list; a new request gets an answer at once (17 Dec 2026). */
+static int np_ask_due(long now)
+{
+    struct np_queue *q = &g_npq;
+    int due = 0;
+    pthread_mutex_lock(&g_np_lock);
+    if (g_npask.total < 40 && q->count > 1 && !q->radio && !q->listed) {
+        if (q->count != g_npask.count) {
+            g_npask.count = q->count;
+            g_npask.tries = 0;
+            g_npask.at = now + 2500;
+        } else if (g_npask.tries < 3 && now >= g_npask.at) {
+            g_npask.tries++;
+            g_npask.total++;
+            g_npask.at = now + (3000L << g_npask.tries);
+            due = g_npask.tries == 3 ? 2 : 1;
+        }
+    }
+    pthread_mutex_unlock(&g_np_lock);
+    return due;
+}
+
+/* 1: the text is in the list and differs from to (which then has it). Longer texts are cut. */
+static int np_take(const struct iap2_param *item, uint16_t id, char *to, size_t cap)
+{
+    struct iap2_param p;
+    size_t n;
+    if (iap2_param_find(item->data, item->len, id, &p) != 1)
+        return 0;
+    for (n = 0; n < p.len && n + 1 < cap && p.data[n]; n++)
+        ;
+    if (strlen(to) == n && memcmp(to, p.data, n) == 0)
+        return 0;
+    memcpy(to, p.data, n);
+    to[n] = '\0';
+    return 1;
+}
+
+static void np_update(const uint8_t *body, size_t len)
+{
+    struct iap2_param item, play;
+    int changed, has_item;
+    if (!body)
+        return;
+    has_item = iap2_param_find(body, len, 0, &item) == 1;     /* MediaItemAttributes */
+    pthread_mutex_lock(&g_np_lock);
+    npq_learn(&g_npq, g_np_title, mono_ms());
+    if (iap2_param_find(body, len, 1, &play) == 1)            /* PlaybackAttributes */
+        npq_playback(&g_npq, play.data, play.len, mono_ms());
+    if (!has_item) {
+        pthread_mutex_unlock(&g_np_lock);
+        return;
+    }
+    changed = np_take(&item, 1, g_np_title, sizeof(g_np_title));
+    if (changed)
+        g_npq.changed_ms = mono_ms();
+    changed |= np_take(&item, 12, g_np_artist, sizeof(g_np_artist));
+    changed |= np_take(&item, 6, g_np_album, sizeof(g_np_album));
+    if (changed)
+        g_np_number++;
+    if (changed && g_log && iap2_queue_probe)
+        LOGI(TAG, "queue: another track, entry %d of %d%s", (int)g_npq.index, (int)g_npq.count, g_npq.radio ? ", a station" : "");
+    pthread_mutex_unlock(&g_np_lock);
+}
+
+unsigned cicplay_now_playing(char *title, unsigned title_cap, char *artist, unsigned artist_cap,
+                             char *album, unsigned album_cap)
+{
+    unsigned n;
+    pthread_mutex_lock(&g_np_lock);
+    snprintf(title, title_cap, "%s", g_np_title);
+    if (artist)
+        snprintf(artist, artist_cap, "%s", g_np_artist);
+    if (album)
+        snprintf(album, album_cap, "%s", g_np_album);
+    n = g_np_number;
+    pthread_mutex_unlock(&g_np_lock);
+    return n;
+}
+/* The queue that track is in. 1: there is one, with a known place in it, and the phone lets us go to another entry. */
+int cicplay_queue(struct cpl_queue *q)
+{
+    int ok, from, way;
+    pthread_mutex_lock(&g_np_lock);
+    npq_learn(&g_npq, g_np_title, mono_ms());
+    q->index = g_npq.index;
+    q->count = g_npq.count;
+    ok = g_npq.count > 1 && g_npq.index >= 0 && g_npq.index < g_npq.count && g_npq.can_set && iap2_queue_jump == 2;
+    if (!ok && iap2_queue_jump == 2 && (way = np_station(&from)) != 0) {
+        q->index = way == NP_LIST ? from : 1;
+        q->count = way == NP_LIST ? g_npq.old_n : 3;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_np_lock);
+    return ok;
+}
+/* 1 if entry i's title is known. */
+int cicplay_queue_title(int i, char *title, unsigned cap)
+{
+    int from, way;
+    title[0] = '\0';
+    pthread_mutex_lock(&g_np_lock);
+    way = np_station(&from);
+    if (way == NP_STEPS)
+        snprintf(title, cap, "%s", i == 0 ? "Previous track" : i == 1 ? g_np_title : i == 2 ? "Next track" : "");
+    else if (way == NP_LIST && i >= 0 && i < g_npq.old_n)
+        snprintf(title, cap, "%s", g_npq.old[i]);
+    else if (i >= 0 && i < NPQ_MAX && i < g_npq.count)
+        snprintf(title, cap, "%s", g_npq.title[i]);
+    pthread_mutex_unlock(&g_np_lock);
+    return title[0] != '\0';
+}
+/* The phone's playback queue (queue.on), for the track list in the instrument cluster: np_queue.h has the titles; the log
+ * says how much of it came, without the titles. */
+static void on_queue(int type, const uint8_t *data, size_t len)
+{
+    int entries = 0, open = 0;
+    int32_t i;
+    pthread_mutex_lock(&g_np_lock);
+    if (type == IAP2_FT_QUEUE_ITEMS && data)
+        entries = npq_file(&g_npq, data, len);
+    else if (type == IAP2_FT_QUEUE_IDS && data)
+        entries = npq_ids(&g_npq, data, len);
+    for (i = 0; i < NPQ_MAX && i < g_npq.listed; i++)
+        open += !g_npq.title[i][0];
+    pthread_mutex_unlock(&g_np_lock);
+    LOGI(TAG, "queue: file type %d (%s), %u bytes, %d entries, %d without a title", type,
+         type == IAP2_FT_QUEUE_IDS ? "ids only" : "with titles", (unsigned)len, entries, open);
+    wake_worker();
+}
+
+/* What the phone says about the queue, however late: 2 index, 3 count, 13 an entry may be asked for, 14 list there, 15 its
+ * file, 17 its content comes. Not its name or the library's, which holds an id of the phone. */
+static void np_log_queue(const uint8_t *body, size_t len)
+{
+    static unsigned lines;
+    struct iap2_param play, p;
+    size_t at = 0, n = 0;
+    char t[160] = "";
+    if (lines >= 400 || iap2_param_find(body, len, 1, &play) != 1)
+        return;
+    while (iap2_param_next(play.data, play.len, &at, &p) == 1 && n + 40 < sizeof(t)) {
+        if ((p.id == 2 || p.id == 3) && p.len == 4)
+            n += (size_t)snprintf(t + n, sizeof(t) - n, " %u=%u", p.id, (unsigned)npq_u32(p.data));
+        else if (p.id == 13 || p.id == 14 || p.id == 15 || p.id == 17)
+            n += (size_t)snprintf(t + n, sizeof(t) - n, " %u=%d", p.id, p.len ? p.data[0] : -1);
+    }
+    if (n) {
+        lines++;
+        LOGI(TAG, "queue: phone says%s", t);
+    }
+}
+
+static void on_iap2_message(void *user, enum iap2_link link, uint16_t id, const uint8_t *body, size_t len)
+{
+    (void)user;
+    (void)link;
+    if (id != 0x5001)
+        return;
+    np_update(body, len);
+    if (g_log && body && iap2_queue_probe)
+        np_log_queue(body, len);
+}
+
 /* ---------------- Wireless transport callbacks ---------------- */
 
 static void on_wl_rfcomm_ready(void *user, struct cp_stream *stream, const char *peer_mac)
@@ -1371,6 +1614,21 @@ static void input_send(const struct input_event *e)
     if (e->kind == CICPLAY_IN_LOCATION) {
         if (g_iap2 && g_location_wanted)
             send_location(&e->loc);
+    } else if (e->kind == CICPLAY_IN_QUEUE) {
+        int from, way, act = 2;
+        pthread_mutex_lock(&g_np_lock);
+        way = np_station(&from);
+        if (way)
+            act = np_pick(e->a, mono_ms());
+        pthread_mutex_unlock(&g_np_lock);
+        if (act == 2) {
+            int rc = iap2_send_queue_index(g_iap2, e->a);
+            LOGI(TAG, "queue: entry %d asked for%s, rc %d", e->a, way ? " in a station" : "", rc);
+        } else if (act && g_airplay) {
+            int rc = airplay_button(g_airplay, act > 0 ? AIRPLAY_BUTTON_NEXT : AIRPLAY_BUTTON_PREVIOUS, 1);
+            airplay_button(g_airplay, act > 0 ? AIRPLAY_BUTTON_NEXT : AIRPLAY_BUTTON_PREVIOUS, 0);
+            LOGI(TAG, "queue: entry %d of a station, by one %s, rc %d", e->a, act > 0 ? "next" : "previous", rc);
+        }
     } else if (g_airplay) {
         static unsigned logged;   /* log the first several inputs and any error for diagnosis */
         int rc = 0;
@@ -1719,6 +1977,7 @@ static void *worker(void *arg)
         .phone_call = on_phone_call,
         .teardown_all = on_teardown_all,
     };
+    np_clear();
     /* Before the receiver: its callbacks may open voice streams at once. */
     voice_start();
     pthread_mutex_lock(&g_lock);
@@ -1745,9 +2004,16 @@ static void *worker(void *arg)
         if (*p != ':')
             strncat(serial, p, 1);
 
+    iap2_queue_probe = access(CPL_QUEUE_ON, F_OK) == 0 ? on_queue : NULL;
+    if (iap2_queue_jump >= 0)      /* -1: a phone refused it since the CIC started */
+        iap2_queue_jump = iap2_queue_probe ? 1 : 0;
+    LOGI(TAG, "queue: %s, going to an entry %s", iap2_queue_probe ? "asked for" : "not asked for (no queue.on)",
+         iap2_queue_jump > 0 ? "offered" : iap2_queue_jump ? "refused before" : "not offered");
+
     static const struct iap2_callbacks icb = {
         .on_stage = on_iap2_stage,
         .on_closed = on_iap2_closed,
+        .on_message = on_iap2_message,
         .on_location_wanted = on_location_wanted,
     };
 
@@ -1851,6 +2117,16 @@ static void *worker(void *arg)
     cpu_read(&cpu_a);
     while (!g_stop && !g_closed) {
         struct timespec now;
+        if (iap2_queue_probe) {
+            int due = np_ask_due(mono_ms());
+            int jumped = np_jumped(mono_ms());
+            if (jumped)
+                LOGI(TAG, "queue: the station %s", jumped > 0 ? "went to the entry" : "did not go to the entry, previous / next only from now on");
+            if (due) {
+                int rc = iap2_ask_queue(g_iap2, due == 2);
+                LOGI(TAG, "queue: no list yet, asked again%s, rc %d", due == 2 ? " after a stop" : "", rc);
+            }
+        }
         worker_wait(200);
         if (wireless && wireless_ctx) {
             struct cp_stream *bt_stream = NULL;
@@ -2186,7 +2462,7 @@ int cicplay_input(int kind, int a, int b)
         return 0;
     }
     if (kind != CICPLAY_IN_KNOB && kind != CICPLAY_IN_TILT && kind != CICPLAY_IN_BUTTON &&
-        kind != CICPLAY_IN_LOCATION && kind != CICPLAY_IN_REQUEST_UI)
+        kind != CICPLAY_IN_LOCATION && kind != CICPLAY_IN_REQUEST_UI && kind != CICPLAY_IN_QUEUE)
         return -1;
     if (kind == CICPLAY_IN_REQUEST_UI && !request_ui_url(a))
         return -1;

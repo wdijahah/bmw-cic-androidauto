@@ -11,7 +11,9 @@
 #define OPCODE_SUCCESS 5
 #define FLAG_LAST 0x40
 #define SETUP_BYTES 12
-#define FILE_TYPE_NOW_PLAYING_ARTWORK 2
+
+void (*iap2_queue_probe)(int type, const uint8_t *data, size_t len);
+volatile int iap2_queue_jump;
 
 void iap2_ft_init(struct iap2_ft_receiver *r)
 {
@@ -70,11 +72,14 @@ static void setup(struct iap2_ft_receiver *r, int id, const uint8_t *d, size_t l
     uint64_t size = 0;
     for (int i = 0; i < 8; i++)
         size = (size << 8) | d[2 + i];
-    if (((d[10] << 8) | d[11]) != FILE_TYPE_NOW_PLAYING_ARTWORK) {
+    int type = d[10] << 8 | d[11];
+    int queue = iap2_queue_probe && (type == IAP2_FT_QUEUE_IDS || type == IAP2_FT_QUEUE_ITEMS);
+    if (type != IAP2_FT_ARTWORK && !queue) {
         reply(out, id, OPCODE_CANCEL);
         return;
     }
-    if (size > IAP2_FT_MAX_ARTWORK_BYTES) {
+    out->type = type;
+    if (size > (queue ? IAP2_FT_MAX_QUEUE_BYTES : IAP2_FT_MAX_ARTWORK_BYTES)) {
         rejected(out, id);
         return;
     }
@@ -105,6 +110,7 @@ static void setup(struct iap2_ft_receiver *r, int id, const uint8_t *d, size_t l
     }
     slot->used = 1;
     slot->id = id;
+    slot->type = type;
     slot->order = r->next_order++;
     slot->expected = (size_t)size;
     slot->received = 0;
@@ -122,6 +128,7 @@ static void data(struct iap2_ft_receiver *r, int id, int flags, const uint8_t *d
     if (!p)
         return;
     size_t chunk = len - 2;
+    out->type = p->type;
     if (chunk > p->expected - p->received) {
         pending_drop(p);
         rejected(out, id);
@@ -160,6 +167,7 @@ void iap2_ft_accept(struct iap2_ft_receiver *r, const uint8_t *d, size_t len,
     case OPCODE_CANCEL: {
         struct iap2_ft_pending *p = pending_find(r, id);
         if (p) {
+            out->type = p->type;
             pending_drop(p);
             complete_empty(out, id);
         }

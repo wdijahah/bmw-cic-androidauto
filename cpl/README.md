@@ -87,10 +87,45 @@ T2UB Nano. Other RTL8821CU Wi-Fi + Bluetooth dongles should work but are unteste
 See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:
 
 - **iDrive hardkeys** (active while CarPlay is on screen and not under camera/PDC): `menu` (default `home`), `option` (`cic_home`), `media` / `cd` (`now_playing`), `radio` (`stock`), `tel` (`phone`), `nav` (`maps`).
-- **Steering wheel / center stack**: `mfl_voice` / `ptt` (`siri`), `mfl_tel` (`call`), `mfl_skip` (`skip`), `panel_skip` (`skip`), `mfl_wheel` / `wheel` (F-series steering-wheel scroll wheel turned, one track a flick: `skip` or `stock`; `mfl_wheel_inverted=1` for up = next / down = previous, default `0`), `mfl_wheel_press` / `wheel_press` (its short push, on the release: `play_pause` or any single-button action). While CarPlay audio is the source, the skip keys and the scroll wheel are CarPlay's alone (the car does not react to them, and a long push of the scroll wheel does nothing); on any other source they are the car's. A scroll wheel push set to a non-media action (e.g. `select`) is CarPlay's whenever that action is, like the other steering-wheel buttons.
+- **Steering wheel / center stack**: `mfl_voice` / `ptt` (`siri`), `mfl_tel` (`call`), `mfl_skip` (`skip`), `panel_skip` (`skip`), `mfl_wheel` / `wheel` (F-series steering-wheel scroll wheel turned, one track a flick: `skip`, or `list` to scroll the playing queue in the instrument cluster, where a push plays the marked track (needs `CPLSET/queue.on`, tested in `B1107-501-1123B`; skips where there is no queue or the cluster's list code is another), or `stock`; `mfl_wheel_inverted=1` for up = next / down = previous when skipping, default `0`), `mfl_wheel_press` / `wheel_press` (its short push, on the release: `play_pause` or any single-button action). While CarPlay audio is the source, the skip keys and the scroll wheel are CarPlay's alone (the car does not react to them, and a long push of the scroll wheel does nothing; where the cluster shows the track, a turn of the scroll wheel also opens the cluster's list, see [Music in the instrument cluster](#music-in-the-instrument-cluster)); on any other source they are the car's. A scroll wheel push set to a non-media action (e.g. `select`) is CarPlay's whenever that action is, like the other steering-wheel buttons.
 - **Actions**: `stock` (pass through to CIC), `home`, `back`, `select` (the knob's push), `cic_home` (leave CarPlay to CIC Main Menu), `maps`, `now_playing`, `phone`, `music`, `siri`, `play_pause`, `play`, `pause`, `next`, `prev`, `call` (answer/end active call even when hidden, else CarPlay Phone), `call_only` (answer/end calls, else stock CIC), `call_accept`, `call_end`, `mute`, and `skip` (`mfl_skip` / `panel_skip` / `mfl_wheel` only).
 
 If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_home` binding stay stock CIC so you cannot be stranded without a CIC Main Menu button.
+
+## Music in the instrument cluster
+
+The instrument cluster shows what CarPlay plays. With CarPlay the car's source is AUX, for which the
+cluster's entertainment list (the one the steering-wheel scroll wheel opens) only says "AUX active / Steer. wheel switch
+controls inactive!". While CarPlay plays, those lines are the track's title, artist and album instead. Nothing to set, and
+it works with every app that tells iOS what it plays. The code in HmiMain that sends this list is found from its vtable
+and compared with the code of `B1107-501-1123B`, where it was read and tested: a build with the same code gets the track
+info, any other is left alone (`plugin.log`: `cluster track hook`). A line shows about 21 characters (a longer title is broken over two), in the letters the cluster's font has.
+
+With `mfl_wheel=list` in `buttons.txt` and the switch `CPLSET/queue.on` the same list becomes the phone's playback queue
+(where the code that sends the list's position and style is that of `B1107-501-1123B` too, and the two are found beside
+the list in the car's memory; `plugin.log` says so: `cluster track: the queue as a list`, `cluster list: position and style`), in
+the look of the car's own track lists: the scroll wheel moves the mark, a push plays the marked track, and the track that
+plays has the tick. Left alone for a few seconds, the list goes back to the track's three lines. `queue.on` makes CarPlay
+ask the phone for its queue and offer to set its position (iAP2 `0x5003`); a phone that refuses the identification with
+that gets it again without, and where an app has no queue, or the checks above do not hold, the wheel skips as with
+`mfl_wheel=skip`. Both parts are tested in `B1107-501-1123B` only; reports from other builds are welcome.
+
+What the apps give (iPhone 16 Pro Max, iOS 27.2.1, December 2026):
+
+| App | Title, artist, album | Queue as a list | Play an entry |
+| --- | --- | --- | --- |
+| Apple Music: album or playlist | yes | yes | yes |
+| Apple Music: autoplay or a station | yes | the list it came from, then previous / this / next | within that list; then one step |
+| Spotify | yes | no (it tells no queue) | no: the wheel skips |
+| foobar2000 | yes | no | no: the wheel skips |
+| VLC | yes | no | no: the wheel skips |
+
+- Apple Music sends the list a moment after an album begins; until then a track without a title is "Track 3".
+- A track picked among those autoplay added turns the queue into a station, for which the phone sends no list and no
+  position. It plays on in the order of the list it was picked from, so that list stays until its end; after that the
+  list is "Previous track", the track that plays and "Next track".
+- A queue may also come as ids without titles. The titles could only be had by reading all of the phone's music library,
+  which is not done: the tracks that have played have their titles, the others their number.
 
 ## Languages
 

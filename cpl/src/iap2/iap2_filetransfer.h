@@ -16,12 +16,17 @@
 #include <stdint.h>
 
 #define IAP2_FT_MAX_PENDING 4
+#define IAP2_FT_ARTWORK 2
+#define IAP2_FT_QUEUE_IDS 3   /* the playback queue: 8 byte ids */
+#define IAP2_FT_QUEUE_ITEMS 6 /* the playback queue: u32 0 count, u32 1 start, per item a group 2 like MediaItemAttributes */
+#define IAP2_FT_MAX_QUEUE_BYTES 262144
 #define IAP2_FT_MAX_ARTWORK_BYTES 2097152
 #define IAP2_FT_MAX_REPLIES 2
 
 struct iap2_ft_pending {
     int used;
     int id;
+    int type;
     uint64_t order; /* insertion order, to evict the oldest */
     size_t expected;
     size_t received;
@@ -42,9 +47,16 @@ struct iap2_ft_outcome {
     int reply_count;
     int completed;
     int id;
+    int type;
     uint8_t *data;
     size_t len;
 };
+
+/* NULL: the queue is neither asked for nor taken. Set before a link starts; called on the pump thread. */
+extern void (*iap2_queue_probe)(int type, const uint8_t *data, size_t len);
+/* Going to an entry of the queue (0x5003), which the identification has to list: 0 not offered, 1 offered, 2 the phone took
+ * it, -1 the phone refused the identification with it (the next one goes without). Set with iap2_queue_probe. */
+extern volatile int iap2_queue_jump;
 
 void iap2_ft_init(struct iap2_ft_receiver *r);
 void iap2_ft_clear(struct iap2_ft_receiver *r);

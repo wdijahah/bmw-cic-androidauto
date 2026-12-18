@@ -6,6 +6,7 @@
  * wired once over the carkit service. Log lines keep DiPlay's wording where it
  * has one.
  */
+#include "iap2_filetransfer.h"
 #include "iap2.h"
 
 #include <pthread.h>
@@ -186,6 +187,26 @@ static void log_rejection(struct link_run *run, const struct iap2_message *msg)
     LOGE(run->tag, "iap2 rx=0x1d03 identification-rejected parameters:%s", ids[0] ? ids : " none");
 }
 
+static struct outcome send_identification(struct link_run *run, int64_t deadline)
+{
+    struct iap2_client *c = run->client;
+    struct iap2_buf body;
+    int64_t left = deadline - iap2_now_ms();
+    if (left <= 0)
+        return ended(IAP2_CLOSE_TIMED_OUT, "iAP2 identification timed out");
+    iap2_buf_init(&body);
+    if (c->wired)
+        iap2_build_identification_wired(&body, &c->wired_config, c->wired_config.location);
+    else
+        iap2_build_identification(&body, &c->config,
+                                  c->config.location && run->link == IAP2_LINK_TUNNEL);
+    size_t bytes = body.len;
+    struct outcome sent = send_message(run, IAP2_MSG_IDENTIFICATION_INFORMATION, &body, left);
+    if (!sent.done)
+        LOGI(run->tag, "iap2 tx=0x1d01 identification-information bytes=%zu", bytes);
+    return sent;
+}
+
 static struct outcome identify(struct link_run *run)
 {
     struct iap2_client *c = run->client;
@@ -219,30 +240,25 @@ static struct outcome identify(struct link_run *run)
         switch (id) {
         case IAP2_MSG_START_IDENTIFICATION: {
             LOGI(run->tag, "iap2 rx=0x1d00 start-identification");
-            struct iap2_buf body;
-            iap2_buf_init(&body);
-            if (c->wired)
-                iap2_build_identification_wired(&body, &c->wired_config, c->wired_config.location);
-            else
-                iap2_build_identification(&body, &c->config,
-                                          c->config.location && run->link == IAP2_LINK_TUNNEL);
-            size_t bytes = body.len;
-            left = deadline - iap2_now_ms();
-            if (left <= 0) {
-                iap2_buf_free(&body);
-                return ended(IAP2_CLOSE_TIMED_OUT, "iAP2 identification timed out");
-            }
-            struct outcome sent =
-                send_message(run, IAP2_MSG_IDENTIFICATION_INFORMATION, &body, left);
+            struct outcome sent = send_identification(run, deadline);
             if (sent.done)
                 return sent;
-            LOGI(run->tag, "iap2 tx=0x1d01 identification-information bytes=%zu", bytes);
             break;
         }
         case IAP2_MSG_IDENTIFICATION_ACCEPTED:
             LOGI(run->tag, "iap2 rx=0x1d02 identification-accepted");
+            if (iap2_queue_jump == 1)
+                iap2_queue_jump = 2;
             return CONTINUE;
         case IAP2_MSG_IDENTIFICATION_REJECTED:
+            if (iap2_queue_jump > 0) {       /* again without what is not needed */
+                iap2_queue_jump = -1;
+                LOGW(run->tag, "iap2 identification again without 0x5003");
+                struct outcome again = send_identification(run, deadline);
+                if (again.done)
+                    return again;
+                break;
+            }
             return ended(IAP2_CLOSE_IDENTIFICATION_REJECTED, "iPhone sent IdentificationRejected");
         default:
             /* As DiPlay: anything else at this point is fatal. */
@@ -960,6 +976,45 @@ int iap2_send_location(struct iap2_client *c, const char *nmea)
     }
     pthread_mutex_unlock(&c->lock);
     return rc;
+}
+
+/* Releases body. */
+static int send_outside(struct iap2_client *c, uint16_t id, struct iap2_buf *body)
+{
+    int rc = -1;
+    pthread_mutex_lock(&c->lock);              /* as iap2_send_location */
+    struct link_run *run = c->wired ? c->usb : c->tunnel;
+    if (run && run->stage >= IAP2_STAGE_SUBSCRIBED && !body->failed)
+        rc = iap2_channel_send(run->channel, id, body->data, body->len, 1000);
+    pthread_mutex_unlock(&c->lock);
+    iap2_buf_free(body);
+    return rc;
+}
+
+int iap2_send_queue_index(struct iap2_client *c, int index)
+{
+    struct iap2_buf body;
+    if (!c || index < 0 || iap2_queue_jump != 2)
+        return -1;
+    iap2_buf_init(&body);
+    iap2_build_queue_index(&body, (uint32_t)index);
+    return send_outside(c, IAP2_MSG_SET_NOW_PLAYING_INFORMATION, &body);
+}
+
+int iap2_ask_queue(struct iap2_client *c, int restart)
+{
+    struct iap2_buf body;
+    uint16_t id;
+    if (!c)
+        return -1;
+    if (restart) {
+        iap2_buf_init(&body);
+        if (send_outside(c, IAP2_MSG_STOP_NOW_PLAYING_UPDATES, &body) != 0)
+            return -1;
+    }
+    iap2_buf_init(&body);
+    id = iap2_build_subscription(&body, 0);
+    return send_outside(c, id, &body);
 }
 
 void iap2_close_bluetooth(struct iap2_client *c)

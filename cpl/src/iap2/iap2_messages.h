@@ -35,6 +35,7 @@ enum {
     IAP2_MSG_START_NOW_PLAYING_UPDATES = 0x5000,
     IAP2_MSG_NOW_PLAYING_UPDATE = 0x5001,
     IAP2_MSG_STOP_NOW_PLAYING_UPDATES = 0x5002,
+    IAP2_MSG_SET_NOW_PLAYING_INFORMATION = 0x5003,
     IAP2_MSG_START_ROUTE_GUIDANCE_UPDATES = 0x5200,
     IAP2_MSG_ROUTE_GUIDANCE_UPDATE = 0x5201,
     IAP2_MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202,
@@ -93,6 +94,7 @@ void iap2_build_identification(struct iap2_buf *b, const struct iap2_wireless_co
 void iap2_build_identification_wired(struct iap2_buf *b, const struct iap2_wired_config *config,
                                      int with_location);
 /* 0xFFFB LocationInformation: parameter 0 is the NMEA text. */
+void iap2_build_queue_index(struct iap2_buf *b, uint32_t index);
 void iap2_build_location(struct iap2_buf *b, const char *nmea);
 /* 0xAA01 AuthenticationCertificate: parameter 0 is the certificate file. */
 void iap2_build_certificate(struct iap2_buf *b, const uint8_t *certificate, size_t len);

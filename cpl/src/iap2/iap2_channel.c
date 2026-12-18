@@ -248,7 +248,10 @@ static void handle_file_transfer(struct iap2_channel *ch, struct iap2_link_engin
         iap2_link_send(engine, IAP2_SESSION_FILE_TRANSFER, outcome.replies[i], 2, iap2_now_ms());
     if (outcome.completed) {
         LOGD(ch->tag, "file transfer id=%d complete bytes=%zu", outcome.id, outcome.len);
-        if (ch->on_artwork)
+        if (outcome.type == IAP2_FT_QUEUE_IDS || outcome.type == IAP2_FT_QUEUE_ITEMS) {
+            if (iap2_queue_probe)
+                iap2_queue_probe(outcome.type, outcome.data, outcome.len);
+        } else if (ch->on_artwork)
             ch->on_artwork(ch->user, outcome.id, outcome.data, outcome.len);
         free(outcome.data);
     }

@@ -123,6 +123,7 @@
  * when it arms, a crash happened during an automatic start and auto-open stays
  * off until the Auto-open button is pressed. */
 #define CPL_AUTO_OFF CPL_DIR "/autostart.off"
+#define CPL_QUEUE_ON CPL_DIR "/queue.on" /* exists = the phone is asked for its playback queue (mfl_wheel=list) */
 #define CPL_AUTO_MARK CPL_DIR "/autostart.run"
 #define CPL_AUTO_DELAY_S                                                       \
   20 /* watcher armed at the earliest this long after plugin create */
@@ -350,6 +351,7 @@
 #define CICPLAY_IN_BYEBYE 7 /* Disconnect button: end the CarPlay session */
 #define CICPLAY_IN_LOCATION                                                    \
   9 /* a = latitude, b = longitude, CIC units (2^32 = 360 deg) */
+#define CICPLAY_IN_QUEUE 11 /* a = the index in the phone's playback queue to play (cicplay_queue), b = 0 */
 #define CICPLAY_IN_REQUEST_UI 10 /* a = CPL_UI_* target, b = 0 */
 
 #define CPL_UI_MAPS 0 /* requestUI url="maps:" (CarPlay Maps / navigation) */
@@ -394,5 +396,9 @@ struct cpl_location {
   unsigned char hour;
   unsigned char minute;
   unsigned char second;
+};
+/* The phone's playback queue, cicplay_queue(): the track that plays is entry index of 0..count - 1. */
+struct cpl_queue {
+    int index, count;
 };
 #endif

@@ -1,4 +1,5 @@
 #include "iap2_messages.h"
+#include "iap2_filetransfer.h"
 
 #include <string.h>
 
@@ -184,7 +185,7 @@ void iap2_build_identification(struct iap2_buf *b, const struct iap2_wireless_co
 
     /* With location, DiPlay inserts its messages after the base lists and
      * before the wireless-only ones. */
-    uint16_t sent[IAP2_WIRELESS_MESSAGES_SENT_COUNT + 1], received[IAP2_WIRELESS_MESSAGES_RECEIVED_COUNT + 2];
+    uint16_t sent[IAP2_WIRELESS_MESSAGES_SENT_COUNT + 2], received[IAP2_WIRELESS_MESSAGES_RECEIVED_COUNT + 2];
     size_t sent_count = 0, received_count = 0;
     for (size_t i = 0; i < IAP2_WIRELESS_MESSAGES_SENT_COUNT; i++) {
         if (with_location && IAP2_WIRELESS_MESSAGES_SENT[i] == IAP2_MSG_ACCESSORY_WIFI_CONFIGURATION)
@@ -198,6 +199,8 @@ void iap2_build_identification(struct iap2_buf *b, const struct iap2_wireless_co
         }
         received[received_count++] = IAP2_WIRELESS_MESSAGES_RECEIVED[i];
     }
+    if (iap2_queue_jump > 0)
+        sent[sent_count++] = IAP2_MSG_SET_NOW_PLAYING_INFORMATION;
     put_identity(b, &id, sent, sent_count, received, received_count, 0);
 
     /* Parameter names in the two transport groups are DiPlay's catalog names. */
@@ -228,7 +231,7 @@ void iap2_build_identification_wired(struct iap2_buf *b, const struct iap2_wired
                                 c->serial,   c->firmware_version, c->hardware_version,
                                 c->language, c->ea_protocol};
     /* Here the location messages simply go at the end of each list. */
-    uint16_t sent[IAP2_WIRED_MESSAGES_SENT_COUNT + 1], received[IAP2_WIRED_MESSAGES_RECEIVED_COUNT + 2];
+    uint16_t sent[IAP2_WIRED_MESSAGES_SENT_COUNT + 2], received[IAP2_WIRED_MESSAGES_RECEIVED_COUNT + 2];
     size_t sent_count = IAP2_WIRED_MESSAGES_SENT_COUNT;
     size_t received_count = IAP2_WIRED_MESSAGES_RECEIVED_COUNT;
     memcpy(sent, IAP2_WIRED_MESSAGES_SENT, sizeof(IAP2_WIRED_MESSAGES_SENT));
@@ -238,6 +241,8 @@ void iap2_build_identification_wired(struct iap2_buf *b, const struct iap2_wired
         received[received_count++] = IAP2_MSG_START_LOCATION_INFORMATION;
         received[received_count++] = IAP2_MSG_STOP_LOCATION_INFORMATION;
     }
+    if (iap2_queue_jump > 0)
+        sent[sent_count++] = IAP2_MSG_SET_NOW_PLAYING_INFORMATION;
     put_identity(b, &id, sent, sent_count, received, received_count, 2);
 
     size_t group = iap2_group_begin(b, 16); /* USBHostTransport */
@@ -249,6 +254,12 @@ void iap2_build_identification_wired(struct iap2_buf *b, const struct iap2_wired
     iap2_group_end(b, group);
 
     put_components(b, c->name, with_location);
+}
+
+/* The entry's index alone (parameter 1); 0 would be the elapsed time. */
+void iap2_build_queue_index(struct iap2_buf *b, uint32_t index)
+{
+    iap2_put_u32(b, 1, index);
 }
 
 void iap2_build_location(struct iap2_buf *b, const char *nmea)
@@ -327,6 +338,9 @@ uint16_t iap2_build_subscription(struct iap2_buf *b, int index)
     /* Each void parameter asks for one attribute; the numbers are DiPlay's. */
     static const uint16_t media_item[] = {1, 4, 6, 12, 26};
     static const uint16_t playback[] = {0, 1, 7};
+    /* With the queue everything there is: 2 index, 3 count, 13 may be set, 14 list there, 15 / 16 its transfer, ... */
+    static const uint16_t queue[] = {2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    static const uint16_t queue_item[] = {0, 1, 6, 12, 14, 16, 18};
     static const uint16_t power[] = {4, 5, 6};
     static const uint16_t communications[] = {0, 4, 5};
     static const uint16_t call_state[] = {0, 1, 2, 3, 4, 11};
@@ -339,7 +353,16 @@ uint16_t iap2_build_subscription(struct iap2_buf *b, int index)
         iap2_group_end(b, group);
         group = iap2_group_begin(b, 1); /* PlaybackAttributes */
         put_voids(b, playback, sizeof(playback) / sizeof(playback[0]));
+        if (iap2_queue_probe) {
+            put_voids(b, queue, sizeof(queue) / sizeof(queue[0]));
+            iap2_put_u32(b, 17, 0); /* the whole list; a file that is too long is refused */
+        }
         iap2_group_end(b, group);
+        if (iap2_queue_probe) {
+            group = iap2_group_begin(b, 2); /* per entry of the queue */
+            put_voids(b, queue_item, sizeof(queue_item) / sizeof(queue_item[0]));
+            iap2_group_end(b, group);
+        }
         return IAP2_MSG_START_NOW_PLAYING_UPDATES;
     case 1:
         iap2_put_u16(b, 0, IAP2_ROUTE_GUIDANCE_COMPONENT_ID);

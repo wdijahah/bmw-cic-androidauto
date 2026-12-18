@@ -43,6 +43,14 @@ static int roller_turn(Roller* r, const void* self, unsigned raw, unsigned long 
     if (same) return ROLLER_NONE;
     return dir > 0 ? ROLLER_PREVIOUS : ROLLER_NEXT;        /* as in a track list: down is the next one */
 }
+/* For a list: every step counts. Returns how far down (below 0: up). */
+static int roller_list(Roller* r, const void* self, unsigned raw, unsigned long now) {
+    if (!roller_owner(&r->turn, self, now)) return 0;
+    int n = roller_steps(raw);
+    if (!n) return 0;
+    r->dir = n > 0 ? 1 : -1; r->step_ms = now;
+    return n > 3 ? -3 : n < -3 ? 3 : -n;
+}
 static int roller_push(Roller* r, const void* self, int v, unsigned long now) {
     if (!roller_owner(&r->push, self, now)) return ROLLER_NONE;
     if (v == 1) {
