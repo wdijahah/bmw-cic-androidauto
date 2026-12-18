@@ -715,7 +715,8 @@ static void hsct_log(const char* why) {
     n = put_str(b, n, " ("); n = put_str(b, n, why); n = put_str(b, n, ")"); b[n] = 0;
     clog(b);
 }
-static void hsct_changed(void*, void*) { hsct_log("changed"); }
+static void ent_renew_seen();
+static void hsct_changed(void*, void*) { hsct_log("changed"); ent_renew_seen(); }
 /* ---- CarPlay's sound: entertainment source 0x80 on the DRA300's decoder 3 ----
  * Connection 0x80: AUX IN of the head unit (FBlock 24.01, HmiMain source 17, entertainment). Its default input is the
  * analog AUX1; the helper auxsrc changes Second's name for it to DEC2, the DRA300's decoder 3, which libcicplay feeds
@@ -2050,6 +2051,50 @@ static int ent_lost(long now) {
     if (ent_other_listed() == 1) ++g_ent_other; else g_ent_other = 0;
     return g_ent_other >= 2 || (unsigned long)(now - g_ent_gone_ms) > 3000UL;
 }
+/* A CIC that is about to sleep and woken again within seconds calls its shutdown off. 0x80 then stays in the connection
+ * table (0x080/1 with mute 0x12 listed, a little later 0x080/0), but the head unit has dropped AUX as its source: the
+ * picture comes back, the sound does not, and Connect only shows the running display again. Seen here, 0x80 is released
+ * once the table has been quiet for CPL_RENEW_MS (the CIC's entertainment side is up again) and the picture is up; its
+ * request goes through voice_tick's "0x80 again" step, with its retries. */
+enum { CPL_RENEW_MS = 6000, CPL_RENEW_REL_MS = 5000 };
+enum { R_IDLE = 0, R_SEEN, R_REL };
+static struct { int st; long at; } g_renew;      /* .bss: zero = R_IDLE */
+static int mute_listed() { static const unsigned short kMute[] = {HSCT_CONN_MUTE}; return hsct_has(kMute, 1, 0); }
+static int ent_state(unsigned* state) { static const unsigned short kMine[] = {CONN_ENT}; return hsct_has(kMine, 1, 0, state); }
+/* HMI thread, from the table's listener: the two states last too short for the tick. */
+static void ent_renew_seen() {
+    unsigned state = 0;
+    if (g_auto_player.phase != AUTO_PLAYING || g_renew.st == R_REL) return;
+    if (g_renew.st == R_IDLE && ent_state(&state) == 1 && state && mute_listed() == 1) {
+        g_renew.st = R_SEEN; clog("the CIC was about to sleep: 0x80 will be renewed");
+    }
+    if (g_renew.st == R_SEEN) g_renew.at = mono_ms();
+}
+static int ent_renew_ready() {
+    unsigned state = 1;
+    return g_iba.ready && !g_iba.stopping && !g_iba_suspended && !g_iba.pending() && media_held() && g_v.st == V_IDLE &&
+           !g_v.media_displaced && !g_v.begin_wait && !prompt_in_flight() && ent_state(&state) == 1 && !state &&
+           mute_listed() == 0;
+}
+/* HMI thread, before voice_tick. */
+static void ent_renew_tick(long now) {
+    if (g_auto_player.phase != AUTO_PLAYING) { g_renew.st = R_IDLE; return; }
+    unsigned long ms = (unsigned long)(now - g_renew.at);
+    if (g_renew.st == R_SEEN && !g_disp_hidden && ms > (unsigned long)CPL_RENEW_MS && ent_renew_ready()) {
+        typedef int (*Connection)(void*, unsigned short, unsigned short);
+        g_renew.st = R_IDLE;
+        if (!iba_before("release 0x80 to renew it")) return;
+        unsigned h = iba_handle();
+        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT);
+        clog_val("0x80 released to renew it, rc", rc);
+        if (rc) { g_renew.st = R_REL; g_renew.at = now; }
+    } else if (g_renew.st == R_REL) {
+        if (ent_listed() == 0) {
+            g_renew.st = R_IDLE;
+            g_v.media_displaced = 1; g_v.media_tries = 0; g_v.media_retry_at = now;   /* voice_tick asks for it */
+        } else if (ms > (unsigned long)CPL_RENEW_REL_MS) { g_renew.st = R_IDLE; clog("0x80 still listed after its release: left as it is"); }
+    }
+}
 static void bg_tick(void* app, NativeBackend& b, long now) {
     if (g_auto_player.phase == AUTO_STARTING && ent_listed() == 1) g_ent_seen = 1;
     if (g_auto_player.phase != AUTO_PLAYING) { g_show_pending = 0; return; }
@@ -2158,6 +2203,7 @@ static void auto_tick(void* app) {
         if (command != 4) handle_phone_request_ui(app, b, now);
         media_unanswered(now);
         g_auto_player.tick(b, now);
+        ent_renew_tick(now);
         voice_tick(app, now);
         prompt_tick(app, now);
         bg_tick(app, b, now);
