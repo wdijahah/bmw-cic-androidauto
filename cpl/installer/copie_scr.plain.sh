@@ -5,6 +5,10 @@
 #  2. CPL/install.sh: logs to the stick, CarPlay's files, its settings.
 #  3. Reboots the CIC only if something changed (so it never loops).
 # Its report goes to the stick only: CPLINSTALL.TXT.
+#
+# Optional progress screen: when both CPLSPLASH and SPLASH.ON are on the stick
+# root, /tmp/cplsplash is started from the stick. Neither file is installed to
+# flash, so the default (no SPLASH.ON) stick behaves exactly as before.
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/bin:/mnt/EFS_RO/opt/bin:/mnt/EFS_RO/bin:/proc/boot
 export PATH
 umask 022
@@ -22,7 +26,20 @@ flush() {
     /bin/sync 2>/dev/null
     sync 2>/dev/null
 }
+prog() { echo "$*" >/tmp/cpl_progress; }
+trap 'RC=$?; if [ "$RC" != 0 ]; then prog "ERR ERROR $RC - SEE CPLINSTALL.TXT"; sleep 2; fi; prog EXIT; sleep 1; rm -f /tmp/cpl_progress /tmp/cplsplash 2>/dev/null; flush' EXIT
 
+prog "2 STARTING"
+# Opt-in only: the splash binary and the marker both live on the stick root.
+if [ -f "$USB/CPLSPLASH" ] && [ -f "$USB/SPLASH.ON" ]; then
+    cp "$USB/CPLSPLASH" /tmp/cplsplash && chmod 755 /tmp/cplsplash && {
+        LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH \
+            /tmp/cplsplash </dev/null >/dev/null 2>&1 &
+        echo "SPLASH_STARTED"
+    }
+fi
+
+prog "10 CHECKING FILES"
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || {
     echo NO_HELPER
     flush
@@ -62,14 +79,18 @@ inst() {
     CHANGED=1
 }
 
+prog "25 INSTALLING"
 . "$PAY/install.sh"
 
+prog "90 FINISHING"
 flush
 if [ "$CHANGED" = 1 ]; then
+    prog "100 INSTALLED"
     echo "INSTALLED_REBOOTING"
     flush
     "$V" sysreboot
 else
+    prog "100 UP TO DATE"
     echo "UP_TO_DATE_NO_REBOOT"
 fi
 flush

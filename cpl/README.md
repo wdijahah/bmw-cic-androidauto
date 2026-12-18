@@ -37,6 +37,14 @@ without the MFi identity, `out/cic_cpl-recovery.zip` is a stick that uninstalls 
 is a read-only stick that dumps `/dev/fs0` (also buildable standalone with `cpl/tools/build_fs0_stick.py`). `--no-blob`
 builds without the DSP decoder blobs (the TI tools are then not needed).
 
+### Optional installer splash
+
+`cpl/src/cplsplash/cplsplash.c` builds a separate `CPLSPLASH` binary at the stick root. It is **off by default**:
+create an empty file named `SPLASH.ON` next to it to show a progress screen while the installer copies files.
+The binary only draws into its own layer-manager surface and never installs anything to the CIC by itself; the
+installer still decides whether a reboot is needed. Remove `SPLASH.ON` to keep the stock installer behavior.
+Events are logged to `CPLSPLASH.TXT` at the stick root.
+
 ## Supported HmiMain builds
 
 | HmiMain build                             | Date       | DSP image |
