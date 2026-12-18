@@ -290,6 +290,12 @@
  * beside CarPlay (airplay/ap_mirror.h). Its picture goes over CarPlay's while it streams. Read at Connect. */
 #define CPL_MIRROR_ON CPL_DIR "/mirror.on"
 
+/* Test switch: with keeppic.on, another audio source picked in the CIC (RADIO, ...) while CarPlay plays no longer ends
+ * CarPlay's display: the player goes on with its picture hidden while the CIC shows its own screens and shown again on
+ * the CarPlay page, over the other source's sound; the phone's media is paused. MEDIA on the CarPlay page asks for
+ * 0x80 again (CarPlay's sound back) and resumes the media. Read at each display start. */
+#define CPL_KEEPPIC_ON CPL_DIR "/keeppic.on"
+
 /* Native 1280x480 route, the only CarPlay video route: the phone is offered
  * 1280x480 (one 1280x480 view area, CPL_WIDE_MM_W x CPL_WIDE_MM_H or
  * physmm.txt), and the DSP writes YCbCr 4:2:2 into surfaces of our own on
