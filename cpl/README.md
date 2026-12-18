@@ -82,6 +82,9 @@ Wireless CarPlay needs a USB Wi-Fi + Bluetooth dongle with the Realtek **RTL8821
 T2UB Nano. Other RTL8821CU Wi-Fi + Bluetooth dongles should work but are untested. Dongles with other Realtek chips
 (RTL8811CU, RTL8812BU, RTL8188 and so on) are not supported.
 
+While wireless CarPlay runs, the logs can be fetched without the stick: open `http://192.168.50.1/` in the phone's
+browser. They contain the CarPlay Wi-Fi password and the phone's identifiers.
+
 ## Button remapping (`CPLSET/buttons.txt`)
 
 See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:

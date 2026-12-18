@@ -37,6 +37,8 @@ int ap_net_recv(int fd, void *buf, size_t len, int timeout_ms);
 int ap_net_recvfrom(int fd, void *buf, size_t len, int timeout_ms, struct ap_addr *from);
 /* Sends everything. Returns 0 or -1. */
 int ap_net_send_all(int fd, const void *buf, size_t len);
+/* A send the peer takes nothing of for this long fails, instead of waiting until the connection is given up. */
+void ap_net_send_timeout(int fd, int ms);
 int ap_net_sendto(int fd, const void *buf, size_t len, const struct ap_addr *to);
 
 /* Unblocks a peer and any reader; the descriptor stays valid until closed. */

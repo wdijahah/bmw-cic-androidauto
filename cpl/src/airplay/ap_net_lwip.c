@@ -259,6 +259,14 @@ int ap_net_send_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
+void ap_net_send_timeout(int fd, int ms)
+{
+    struct timeval t;
+    t.tv_sec = ms / 1000;
+    t.tv_usec = (ms % 1000) * 1000;
+    lwip_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof(t));
+}
+
 int ap_net_sendto(int fd, const void *buf, size_t len, const struct ap_addr *to)
 {
     ssize_t n = lwip_sendto(fd, buf, len, 0, (const struct sockaddr *)to->storage, to->len);
