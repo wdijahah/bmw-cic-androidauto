@@ -92,6 +92,38 @@ See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:
 
 If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_home` binding stay stock CIC so you cannot be stranded without a CIC Main Menu button.
 
+## Turn arrows in the instrument cluster
+
+With the switch `CPLSET/arrows.on` (an empty file) the instrument cluster shows the next turn of the phone's route: an
+arrow, the distance and its unit, in the place where BMW's own navigation shows its arrow. The phone sends the route as
+iAP2 route guidance; nothing is read from the picture. Tested with Apple Maps only, in one car (F11, CIC with
+Professional navigation, HmiMain `B1107-501-1123B`, the standard instrument cluster, left-hand traffic).
+
+![The arrows: one picture for each maneuver kind of the phone](docs/cluster-arrows.png)
+
+The colour is the cluster's own (the same colour number as BMW's arrows); the orange of the picture is an example.
+
+- The phone names each maneuver by a kind (0 to 53: left, keep right, off ramp, roundabout exit 3, ...). The kind
+  decides the picture and its side. The angle the phone sends with it is used at roundabouts only, because it can point
+  to the other side of the kind.
+- BMW's navigation goes first: while its own guidance is on, nothing is drawn.
+- The arrows are sent through HmiMain to the cluster's drawing terminal (MOST FBlock `0x82`), into the areas BMW's
+  navigation made there.
+
+The feature checks the car before it does anything, and stays off if a check fails. No version name is asked for:
+
+1. The code of HmiMain that it calls or wraps (12 functions) must be the same bytes as in `B1107-501-1123B`, where it
+   was read. Each address is first compared with the limits of HmiMain's code, so nothing outside of it is read.
+2. BMW's navigation program must be the build this was read from, and must have made the cluster's areas: their numbers
+   are read from it at each Connect. Without them nothing is drawn.
+3. The channel to the cluster must be connected.
+
+`plugin.log` says what was found (`cluster arrows ready`, `cluster arrows: areas from this cluster`, `cluster arrows:
+off, ...`). In practice the checks hold in `B1107-501-1123B` and in a build with the same code at the same places;
+reports and logs from other builds and other instrument clusters are welcome. With `CPLSET/arrowtest.on` a left arrow
+with "2" and then a right arrow with "1" show for 12 seconds each after a Connect, without a route: a test of the
+channel that needs no drive.
+
 ## Languages
 
 The CarPlay page follows the language set on the CIC: the button labels, the settings line under them and the status
