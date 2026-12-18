@@ -6,6 +6,7 @@
 #include "cp_mfi.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,8 @@ struct mfi_local {
     mbedtls_mpi d;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
+    pthread_mutex_t lock;   /* one instance is shared by every AirPlay control thread and the iAP2
+                             * thread; mbedTLS is built without threading, so serialise the sign */
 };
 
 static uint8_t *read_file(const char *dir, const char *name, size_t *len)
@@ -53,8 +56,10 @@ static int local_sign(struct cp_mfi *mfi, const uint8_t digest[32], uint8_t sign
     mbedtls_mpi r, s;
     mbedtls_mpi_init(&r);
     mbedtls_mpi_init(&s);
+    pthread_mutex_lock(&m->lock);   /* mbedtls_ecdsa_sign mutates the shared drbg and the grp.T comb cache */
     int rc = mbedtls_ecdsa_sign(&m->grp, &r, &s, &m->d, digest, 32, mbedtls_ctr_drbg_random,
                                 &m->drbg);
+    pthread_mutex_unlock(&m->lock);
     if (rc == 0)
         rc = mbedtls_mpi_write_binary(&r, signature, 32);
     if (rc == 0)
@@ -126,6 +131,7 @@ struct cp_mfi *cp_mfi_local_load(const char *directory)
     mbedtls_mpi_init(&m->d);
     mbedtls_entropy_init(&m->entropy);
     mbedtls_ctr_drbg_init(&m->drbg);
+    pthread_mutex_init(&m->lock, NULL);
 
     uint8_t d[32];
     m->certificate = read_file(directory, "certificate.p7b", &m->base.certificate_len);
@@ -174,6 +180,7 @@ void cp_mfi_local_free(struct cp_mfi *mfi)
     mbedtls_ecp_group_free(&m->grp);
     mbedtls_ctr_drbg_free(&m->drbg);
     mbedtls_entropy_free(&m->entropy);
+    pthread_mutex_destroy(&m->lock);
     free(m->certificate);
     free(m);
 }

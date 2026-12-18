@@ -625,6 +625,15 @@ struct cp_rtl_qnx *cp_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
     if (conn_get() != 0)
         return NULL;
 
+    /* A prior session whose dongle was yanked leaves g_open_gone set (on_remove). eject_cdrom's pipe I/O
+     * short-circuits while it is set, so on a fresh open the CD-ROM is never ejected, the dongle stays in
+     * mass-storage mode, and wireless CarPlay stays broken until HmiMain restarts. Clear the open-device
+     * state here, before the eject/device-wait loop, instead of only after a successful open. */
+    pthread_mutex_lock(&g_mx);
+    g_open_gone = 0;
+    g_has_open = 0;
+    pthread_mutex_unlock(&g_mx);
+
     while (now_ms() < deadline_ms && !(cancelled && cancelled())) {
         has_wlan = has_bt = has_cdrom = 0;
         pthread_mutex_lock(&g_mx);

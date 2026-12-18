@@ -5,6 +5,9 @@
 #include <string.h>
 
 #define MAX_DEPTH 32
+#define MAX_NODES 65536   /* total objects a decode may materialise, independent of depth: a shared/looping
+                           * reference graph expands into a tree far larger than num_objects, so MAX_DEPTH
+                           * alone does not bound the work. 65536 is orders of magnitude over any real plist. */
 #define DUMP_DATA_BYTES 48
 
 static struct ap_pl *node(enum ap_pl_type type)
@@ -498,6 +501,7 @@ struct dec {
     size_t table;       /* offset table position */
     size_t num_objects;
     int offset_size, ref_size;
+    size_t *left;       /* remaining node budget, shared across the whole decode */
 };
 
 static bool dec_be(const struct dec *d, size_t pos, size_t size, uint64_t *out)
@@ -593,6 +597,9 @@ static char *key_text(const struct ap_pl *key)
 static struct ap_pl *dec_object(const struct dec *d, uint64_t index, int depth)
 {
     uint64_t off;
+    if (*d->left == 0)   /* node budget exhausted: reject rather than expand a crafted reference graph */
+        return NULL;
+    (*d->left)--;
     if (depth > MAX_DEPTH || index >= d->num_objects ||
         !dec_be(d, d->table + (size_t)index * (size_t)d->offset_size, (size_t)d->offset_size, &off) ||
         off >= d->len)
@@ -704,6 +711,8 @@ struct ap_pl *ap_bplist_decode(const uint8_t *buf, size_t len)
         return NULL;
     d.table = (size_t)table;
     d.num_objects = (size_t)num;
+    size_t budget = MAX_NODES;
+    d.left = &budget;
     return dec_object(&d, top, 0);
 }
 

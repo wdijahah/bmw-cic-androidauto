@@ -145,7 +145,7 @@ static uint32_t aac_take(uint8_t *out, uint32_t max)
     while (k < len) { uint32_t o = (g_ac[0].rpos + 2 + k) & (ARING_CH - 1), m = ARING_CH - o; if (m > len - k) m = len - k; memcpy(out + k, d + o, m); k += m; }
     g_ac[0].rpos += len + 2;
     if (len > 7 && out[0] == 0xff && (out[1] & 0xf6) == 0xf0) {   /* ADTS -> raw AU */
-        uint32_t hl = (out[1] & 1) ? 7 : 9; memmove(out, out + hl, len - hl); len -= hl;
+        uint32_t hl = (out[1] & 1) ? 7 : 9; if (len <= hl) return 0; memmove(out, out + hl, len - hl); len -= hl;
     }
     return len;
 }
