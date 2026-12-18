@@ -1825,7 +1825,18 @@ static void *worker(void *arg)
         wc.firmware_version = CPL_VERSION;
         wc.hardware_version = "1.0";
         wc.usb_interface = 3;
-        wc.available_current_ma = 0;
+        wc.available_current_ma = CPL_CHARGE_MA;
+        {
+            FILE *f = fopen(CPL_CHARGE_TXT, "r");
+            int v = -1;
+            if (f) {
+                if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 65535)
+                    wc.available_current_ma = v;
+                fclose(f);
+            }
+            LOGI(TAG, "power source: availableCurrent=%dmA%s", wc.available_current_ma,
+                 f ? " (" CPL_CHARGE_TXT ")" : "");
+        }
         wc.ip_addresses[0] = usb.address;
         wc.ip_address_count = 1;
         wc.airplay_port = airplay_port(airplay);
