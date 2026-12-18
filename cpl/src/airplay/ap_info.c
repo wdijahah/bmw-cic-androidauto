@@ -252,7 +252,9 @@ static struct ap_pl *audio_formats(int entertainment_rate, bool microphone, bool
     ap_pl_append(list, audio_format(100, "media", pcm_all, 0));
     ap_pl_append(list, audio_format(100, "telephony", mic_pcm | opus_voice, in_voice));
     ap_pl_append(list, audio_format(100, "speechRecognition", mic_pcm | opus_voice, in_voice));
-    ap_pl_append(list, audio_format(101, "default", pcm_all | opus_alert, 0));
+    /* Navigation prompts (alt audio): no 8 kHz. iOS takes the lowest rate offered, and 8 kHz prompts sound thin
+     * and far away after the CIC's 16 kHz FABNavi (issue #30). */
+    ap_pl_append(list, audio_format(101, "default", (pcm_all & ~(uint64_t)0xc) | opus_alert, 0));
     /* MainHigh (102) media: LPCM stereo at the entertainment rate, plus AAC-LC
      * only when main_high_aac is set (over Wi-Fi, where the phone wants it). */
     ap_pl_append(list,
