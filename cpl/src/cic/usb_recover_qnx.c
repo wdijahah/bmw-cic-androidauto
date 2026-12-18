@@ -228,6 +228,9 @@ static int hc_reset_all(void)
 
 /* ---------------- io-usb ---------------- */
 
+/* An io-usb that got SIGKILL (bus mastering off) but had not gone yet when cp_iousb_stop() gave up. 0 = none. */
+static int g_killed_pid;
+
 int cp_iousb_stop(void)
 {
     int pid = io_usb_pid(), h, rc = 0;
@@ -236,6 +239,8 @@ int cp_iousb_stop(void)
         return -1;
     }
     if (pid == 0) {
+        if (g_killed_pid)                /* the one we killed went away late: reset the controllers first */
+            return cp_iousb_reap() == 1 ? 0 : -1;
         LOGW(TAG, "io-usb does not run");
         return 0;
     }
@@ -263,8 +268,14 @@ int cp_iousb_stop(void)
     }
     if (hc_master_off() != 0) {
         rc = -1;                         /* a controller could go on writing: leave things as they are */
-    } else if (kill(pid, SIGKILL) != 0 || !wait_gone(pid, 3000)) {
-        LOGE(TAG, "io-usb (pid %d) does not go away", pid);
+    } else if (kill(pid, SIGKILL) != 0) {
+        LOGE(TAG, "SIGKILL to io-usb (pid %d): errno %d", pid, errno);
+        rc = -1;
+    } else if (!wait_gone(pid, 8000)) {
+        /* Seen in the car (issue #25): the killed io-usb goes away a second or two after a 3 s wait. Bus mastering
+         * is off, so nothing writes any more: remember it, and cp_iousb_reap() finishes the stop once it is gone. */
+        LOGE(TAG, "io-usb (pid %d) does not go away in 8 s: finishing the stop later", pid);
+        g_killed_pid = pid;
         rc = -1;
     } else {
         rc = hc_reset_all();
@@ -273,6 +284,31 @@ int cp_iousb_stop(void)
     }
     pci_detach((unsigned)h);
     return rc;
+}
+
+int cp_iousb_reap(void)
+{
+    int pid = g_killed_pid, h, rc;
+    if (!pid)
+        return 0;
+    if (!(kill(pid, 0) != 0 && errno == ESRCH))
+        return -1;                       /* still there */
+    if (io_usb_pid() != 0) {
+        g_killed_pid = 0;
+        LOGW(TAG, "io-usb (pid %d) is gone, but another io-usb runs: not touching the controllers", pid);
+        return 0;
+    }
+    if ((h = pci_attach(0)) == -1) {
+        LOGE(TAG, "pci_attach errno %d: controllers not reset after io-usb (pid %d) went away", errno, pid);
+        return -1;
+    }
+    rc = hc_reset_all();
+    pci_detach((unsigned)h);
+    if (rc != 0)
+        return -1;                       /* kept: the next call tries the reset again */
+    g_killed_pid = 0;
+    LOGI(TAG, "io-usb (pid %d) went away late, controllers reset", pid);
+    return 1;
 }
 
 int cp_iousb_start(void)
@@ -331,6 +367,11 @@ int cp_iousb_stop(void)
 {
     LOGE(TAG, "not the CIC: no io-usb");
     return -1;
+}
+
+int cp_iousb_reap(void)
+{
+    return 0;
 }
 
 int cp_iousb_start(void)
