@@ -294,6 +294,29 @@ static void dra_cfg(struct dra_out_cfg *c)
     }
 }
 
+/* media_gain_db.txt: 3, 6 or 9 (dB) and nothing else but white space; 0 otherwise (off). Never a surprise: a damaged
+ * file is off, not the nearest value. */
+int cicplay_media_boost_file(void)
+{
+    char b[8] = "";
+    int v, n;
+    FILE *f = fopen(CPL_MEDIA_GAIN_TXT, "r");
+    if (!f)
+        return 0;
+    n = (int)fread(b, 1, sizeof(b), f);
+    fclose(f);
+    v = n > 0 && (b[0] == '3' || b[0] == '6' || b[0] == '9') ? b[0] - '0' : 0;
+    if (n == (int)sizeof(b))
+        v = 0;
+    while (--n > 0)
+        if (b[n] != ' ' && b[n] != '\t' && b[n] != '\r' && b[n] != '\n')
+            v = 0;
+    return v;
+}
+
+/* CPPlugin (any thread): the volume boost of the media from now on, in dB (0, 3, 6, 9). Returns at once. */
+void cicplay_media_boost(int db) { dra_out_boost(db); }
+
 /* Which codecs /info offers besides LPCM. Over USB none, so wired audio stays uncompressed LPCM and avoids
  * software decoding on the SH4 (offering buffered stream 103 causes iOS apps such as Safari to select AAC).
  * Over Wi-Fi the phone sends no LPCM (with only LPCM offered it sets up no audio at all), so media is offered
@@ -380,6 +403,7 @@ static void media_apply(struct session *s)
         {
             struct dra_out_cfg c;
             dra_cfg(&c);
+            dra_out_boost(cicplay_media_boost_file());
             LOGI(TAG, "audio: DRA300 decoder 3 (%s mode, %d packs a buffer, target %d ms; prompts on FABNavi under 0x58)",
                  c.push ? "push" : "pull", c.pull_packs, c.target_ms);
             s->audio = audio_start(&c);
@@ -2027,6 +2051,7 @@ out:
     voice_stop();
     g_voice_conn = 0;
     g_prompt_conn = 0;
+    dra_out_prompt(0);
     g_call_mode = 0;
     g_telephony_open = 0;
     g_alert_open = 0;
@@ -2145,6 +2170,7 @@ int cicplay_prompt_wanted(void) { return voice_nav_busy(); }
 void cicplay_prompt_connection(int on)
 {
     voice_nav_connection(on);      /* the worker logs the change (no file I/O here) */
+    dra_out_prompt(on);
     g_prompt_conn = on != 0;
 }
 
