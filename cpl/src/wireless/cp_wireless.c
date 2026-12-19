@@ -79,6 +79,8 @@ struct snd_item {
 
 struct snd_stats {
     unsigned sent, failed, dropped, slow, max_ms;
+    unsigned fail_run;      /* failed sends in a row: the dongle is gone when every send fails */
+    uint64_t fail_since;    /* the first of them */
 };
 
 struct cp_wireless {
@@ -254,10 +256,14 @@ static void *snd_thread_main(void *arg)
         w->snd_busy_since = 0;
         w->snd_head = (w->snd_head + 1u) % SND_SLOTS;
         w->snd_count--;
-        if (rc == 0)
+        if (rc == 0) {
             w->snd.sent++;
-        else
+            w->snd.fail_run = 0;
+        } else {
             w->snd.failed++;
+            if (!w->snd.fail_run++)
+                w->snd.fail_since = mono_ms();
+        }
         if (ms > w->snd.max_ms)
             w->snd.max_ms = ms;
         if (ms >= SND_SLOW_MS || rc != 0) {
@@ -846,6 +852,18 @@ const char *cp_wireless_ipv6(const struct cp_wireless *w)
     return (w && w->net) ? cp_net_eth_ipv6_text(w->net) : "";
 }
 int cp_wireless_channel(const struct cp_wireless *w) { return w ? (int)w->channel : 36; }
+
+/* 1: every send to the dongle has failed for 3 s (at least 4 of them): it was pulled out or died. */
+int cp_wireless_dongle_gone(struct cp_wireless *w)
+{
+    int gone;
+    if (!w)
+        return 0;
+    pthread_mutex_lock(&w->snd_lock);
+    gone = w->snd.fail_run >= 4u && mono_ms() - w->snd.fail_since >= 3000u;
+    pthread_mutex_unlock(&w->snd_lock);
+    return gone;
+}
 
 int cp_wireless_page_phone(struct cp_wireless *w, int force)
 {

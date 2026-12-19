@@ -155,6 +155,7 @@
 #define CPL_MSG_RESULT_NO_IPHONE "No iPhone in CarPlay mode"
 #define CPL_MSG_RESULT_IAP2 "CarPlay failed to start"
 #define CPL_MSG_RESULT_LEFT_AIRPLAY "iPhone disconnected"
+#define CPL_MSG_RESULT_DONGLE_GONE "Wireless adapter unplugged"
 #define CPL_MSG_RESULT_NO_AIRPLAY_WL "iPhone did not connect (Wi-Fi)"
 #define CPL_MSG_RESULT_NO_AIRPLAY_USB "iPhone did not connect (USB)"
 #define CPL_MSG_RESULT_STOPPED "Stopped"

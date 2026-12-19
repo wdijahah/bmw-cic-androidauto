@@ -58,6 +58,8 @@ const char *cp_wireless_bt_mac(const struct cp_wireless *w);
 const char *cp_wireless_ipv4(const struct cp_wireless *w);
 const char *cp_wireless_ipv6(const struct cp_wireless *w);
 int cp_wireless_channel(const struct cp_wireless *w);
+/* 1: every send to the dongle has failed for 3 s: unplugged or dead (the session ends at once). */
+int cp_wireless_dongle_gone(struct cp_wireless *w);
 
 int cp_wireless_page_phone(struct cp_wireless *w, int force);
 void cp_wireless_drop_bt(struct cp_wireless *w);
