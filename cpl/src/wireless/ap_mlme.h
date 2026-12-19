@@ -115,6 +115,8 @@ const char *ap_sta_gone_text(int why);
 /* Data from a station not associated is answered with a Deauthentication (reason 7) at most this often per address. */
 #define AP_CLASS3_DEAUTH_MS 1000u
 
+#define AP_SHUT_OUT_MAX 16
+
 struct ap_mlme_stats {
     /* power save */
     unsigned ps_queued;  /* unicast frames held for the dozing phone */
@@ -147,6 +149,8 @@ struct ap_mlme {
     struct ap_sta_assoc_info sta_info;
     uint64_t last_sta_rx_ms;
     uint64_t sta_assoc_ms;      /* when it associated */
+    uint8_t shut_out[AP_SHUT_OUT_MAX][6]; /* ap_mlme_shut_out */
+    int shut_out_n;
     uint8_t refused_mac[6];     /* the last station refused: logged once per address */
     uint8_t class3_mac[6];      /* the last station not associated that sent data and was deauthenticated */
     uint64_t class3_ms;         /* when */
@@ -207,6 +211,10 @@ int ap_mlme_poll(struct ap_mlme *ap, uint64_t now_ms);
 
 /* Force-deauthenticates the associated STA (if any). */
 void ap_mlme_deauth_sta(struct ap_mlme *ap, uint16_t reason_code);
+
+/* These stations are refused until the next call: other known phones, while one of them has been chosen. The associated
+ * station is deauthenticated if it is among them. */
+void ap_mlme_shut_out(struct ap_mlme *ap, uint8_t macs[][6], int n);
 
 /* Parses a (Re)Association Request (24-byte header included). 0 or -1. */
 int ap_mlme_parse_assoc_req(const uint8_t *mpdu, size_t len, int reassoc, struct ap_sta_assoc_info *out);

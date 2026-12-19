@@ -302,6 +302,12 @@ struct airplay_callbacks {
      * timeout).
      */
     void (*teardown_all)(void *user);
+
+    /*
+     * Control thread. Optional. The phone's addresses from its session SETUP: deviceID (its Bluetooth address) and
+     * macAddress (its address on this Wi-Fi), "AA:BB:CC:DD:EE:FF", either may be "" if it sent none.
+     */
+    void (*phone_ids)(void *user, const char *bluetooth, const char *wifi);
 };
 
 enum airplay_button {

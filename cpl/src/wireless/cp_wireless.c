@@ -101,6 +101,8 @@ struct cp_wireless {
     struct cp_mdns *mdns;
     struct cp_ctrl *ctrl;
     struct bt_stack *bt;
+    uint8_t shut_out[AP_SHUT_OUT_MAX][6]; /* as last given to mlme */
+    int shut_out_n;
 
     /* Async TX queue off the lwIP core lock */
     struct tx_item *txq;
@@ -868,4 +870,36 @@ void cp_wireless_clear_manual_disconnect(struct cp_wireless *w)
 {
     if (w && w->bt)
         bt_stack_clear_manual_disconnect(w->bt);
+}
+
+void cp_wireless_phones(struct cp_wireless *w, const char *session_peer)
+{
+    uint8_t out[AP_SHUT_OUT_MAX][6];
+    int n;
+    if (!w || !w->bt)
+        return;
+    bt_stack_hold(w->bt, session_peer);
+    n = bt_stack_shut_out(w->bt, session_peer, out, AP_SHUT_OUT_MAX);
+    if (n == w->shut_out_n && memcmp(out, w->shut_out, (size_t)n * 6u) == 0)
+        return;
+    memcpy(w->shut_out, out, (size_t)n * 6u);
+    w->shut_out_n = n;
+    pthread_mutex_lock(&w->rtl_lock);
+    ap_mlme_shut_out(&w->mlme, out, n);
+    pthread_mutex_unlock(&w->rtl_lock);
+}
+
+void cp_wireless_phone_used(struct cp_wireless *w, const char *peer_mac, const uint8_t *sta)
+{
+    if (!w || !w->bt)
+        return;
+    bt_stack_mark_used(w->bt, peer_mac);
+    if (sta)
+        bt_stack_learn_wifi(w->bt, peer_mac, sta);
+}
+
+int cp_wireless_phone_by_wifi(struct cp_wireless *w, const uint8_t sta[6], char out[18])
+{
+    out[0] = '\0';
+    return w && w->bt ? bt_stack_peer_by_wifi(w->bt, sta, out) : 0;
 }

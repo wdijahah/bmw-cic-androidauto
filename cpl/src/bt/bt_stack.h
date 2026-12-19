@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "bt_hci_usb.h"
+#include "bt/bt_phones.h"
 #include "cp_stream.h"
 
 struct bt_stack;
@@ -41,8 +42,8 @@ const char *bt_stack_mac(const struct bt_stack *bt);
 void bt_stack_bd_addr(const struct bt_stack *bt, uint8_t out[6]);
 
 /* Initiates an outgoing ACL + Auth + Encrypt + SDP + RFCOMM connection to the
- * most recently bonded phone (skipping any marked manually disconnected unless
- * force=1). Returns 0 if paging started, -1 if no eligible bonded phone or busy. */
+ * next phone in the calling order: picked by hand (bt_phones_ask), main, the last ones used, the rest (skipping any
+ * marked manually disconnected unless force=1). Returns 0 if paging started, -1 if no eligible bonded phone or busy. */
 int bt_stack_page_bonded(struct bt_stack *bt, int force);
 
 /* Drops the active RFCOMM/ACL connection (e.g. after AirPlay iAP2 tunnel is up). */
@@ -52,6 +53,17 @@ void bt_stack_drop_link(struct bt_stack *bt);
 void bt_stack_mark_manual_disconnect(struct bt_stack *bt, const char *peer_mac);
 void bt_stack_clear_manual_disconnect(struct bt_stack *bt);
 int bt_stack_is_manually_disconnected(const struct bt_stack *bt, const char *peer_mac);
+
+/* CarPlay runs with this phone: no other may call in. NULL: it ended. */
+void bt_stack_hold(struct bt_stack *bt, const char *peer_mac);
+/* CarPlay ran with this phone: it is the last one used now. */
+void bt_stack_mark_used(struct bt_stack *bt, const char *peer_mac);
+/* The phone's address on our Wi-Fi, which is not its Bluetooth address. */
+void bt_stack_learn_wifi(struct bt_stack *bt, const char *peer_mac, const uint8_t sta[6]);
+int bt_stack_peer_by_wifi(struct bt_stack *bt, const uint8_t sta[6], char out[18]);
+/* Wi-Fi addresses of the known phones that must not take the Wi-Fi's one place now. iPhones join by themselves, often
+ * before Bluetooth is up. session_peer: the phone CarPlay runs with, or NULL. Returns how many. */
+int bt_stack_shut_out(struct bt_stack *bt, const char *session_peer, uint8_t out[][6], int max);
 
 /* Number of stored bonded devices. */
 int bt_stack_bond_count(const struct bt_stack *bt);

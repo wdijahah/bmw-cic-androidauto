@@ -502,6 +502,8 @@ static struct ap_pl *setup_session(struct ap_session *s, const struct ap_pl *req
          name ? name : "", device ? device : "", mac ? mac : "", model ? model : "", os ? os : "",
          src ? src : "");
     warn_unused_keys(req, known, "SETUP session");
+    if (server->cb.phone_ids)
+        server->cb.phone_ids(server->user, device ? device : "", mac ? mac : "");
 
     ap_pl_get_uint(req, "timingPort", &timing_port);
     if (!s->ntp) {

@@ -131,7 +131,9 @@ namespace {
 enum {
     MODEL_STATUS = 382,
     MODEL_SCREEN = 386,
-    EVENT_OPEN_CP = 402, EVENT_MAIN = 406
+    MODEL_PHONE_ROW = 621, MODEL_PHONES_LINE = 627, /* 621..626 */
+    MODEL_PHONE_CONNECT = 628, MODEL_PHONE_MAIN = 629, MODEL_PHONE_REMOVE = 630, MODEL_PHONE_LINE = 631,
+    EVENT_OPEN_CP = 402, EVENT_MAIN = 406, EVENT_PHONES = 634, EVENT_PHONE = 635
 };
 #endif /* !CPL_HMI_HOST_TEST */
 /* enum airplay_button values (src/airplay/airplay.h), passed through cicplay_input. */
@@ -564,6 +566,7 @@ static void visible_event(int vis) {
 #include "tui_key_scan.h"
 #include "cpl_buttons.h"
 #include "hsct_resolve.h"
+#include "../bt/bt_phones.h"
 /* HmiMain build profile (iba_profiles.h). 0 until iba_profile_select() found one;
  * until then iba_a() returns the E9x address unchanged. */
 static const IbaProfile* g_iba_profile = 0;
@@ -4106,6 +4109,103 @@ static void hmi_on_logs(void* app, int on) {
 static void hmi_on_page_open(void* app) {
     status_line(app);
 }
+/* ---- "Phones" pages: the list in the order the phones are called (bt_stack.c), and one phone. HMI thread only. ---- */
+static bt_phone g_ph[CPL_PHONE_ROWS];
+static int g_ph_n;              /* how many of g_ph are phones */
+static char g_ph_mac[18];       /* the phone whose page is open */
+static int g_ph_sure;           /* "Remove" pressed once */
+static const char* g_ph_note;   /* stays on the list's line until the list is opened anew */
+
+#define PHONE_TEXT_MAX (BT_PHONE_NAME + 64)   /* a name and the texts around it */
+static int phone_same(const char* a, const char* b) { while (*a && *a == *b) { ++a; ++b; } return *a == *b; }
+static unsigned put_phone(char* t, unsigned n, const bt_phone& p) {
+    if (p.name[0]) return put_str(t, n, p.name);
+    n = put_str(t, n, CPL_MSG_PHONE_NONAME);
+    t[n++] = p.mac[12]; t[n++] = p.mac[13]; t[n++] = p.mac[15]; t[n++] = p.mac[16];
+    return n;
+}
+static void phones_show(void* app, const char* line) {
+    int all = bt_phones_list(CPL_STATE_DIR, g_ph, CPL_PHONE_ROWS), last = 1;
+    g_ph_n = all < CPL_PHONE_ROWS ? all : CPL_PHONE_ROWS;
+    for (int i = 0; i < CPL_PHONE_ROWS; ++i) {
+        char t[PHONE_TEXT_MAX]; unsigned n;
+        if (i >= g_ph_n) { ui(app, MODEL_PHONE_ROW + i, CPL_MSG_PHONE_FREE); continue; }
+        const bt_phone& p = g_ph[i];
+        n = put_phone(t, 0, p);
+        n = put_str(t, n, p.main ? CPL_MSG_PHONE_IS_MAIN : p.used && last ? CPL_MSG_PHONE_IS_LAST : "");
+        n = put_str(t, n, p.here ? CPL_MSG_PHONE_HERE : "");
+        t[n] = 0;
+        if (!p.main) last = 0;
+        ui(app, MODEL_PHONE_ROW + i, t);
+    }
+    if (line) g_ph_note = line;
+    ui(app, MODEL_PHONES_LINE, g_ph_note ? g_ph_note : !all ? CPL_MSG_PHONES_NONE : all > CPL_PHONE_ROWS ? CPL_MSG_PHONES_MORE
+                                                                                           : CPL_MSG_PHONES_ORDER);
+}
+static const bt_phone* phone_chosen() {
+    int all = bt_phones_list(CPL_STATE_DIR, g_ph, CPL_PHONE_ROWS);
+    g_ph_n = all < CPL_PHONE_ROWS ? all : CPL_PHONE_ROWS;
+    for (int i = 0; i < g_ph_n; ++i) if (phone_same(g_ph[i].mac, g_ph_mac)) return &g_ph[i];
+    return 0;
+}
+static void phone_show(void* app, const char* line) {
+    char t[PHONE_TEXT_MAX];
+    const bt_phone* p = phone_chosen();
+    if (!p) return;
+    t[put_phone(t, put_str(t, 0, CPL_MSG_PHONE_CONNECT), *p)] = 0;
+    ui(app, MODEL_PHONE_CONNECT, t);
+    ui(app, MODEL_PHONE_MAIN, p->main ? CPL_MSG_PHONE_MAIN_YES : CPL_MSG_PHONE_MAIN_NO);
+    ui(app, MODEL_PHONE_REMOVE, g_ph_sure ? CPL_MSG_PHONE_REMOVE_SURE : CPL_MSG_PHONE_REMOVE);
+    ui(app, MODEL_PHONE_LINE, line);
+}
+static void hmi_on_phones(void* app, int what) {
+    if (!app) return;
+    if (what >= CPL_PHONE_ROW) {
+        int i = what - CPL_PHONE_ROW;
+        if (i >= g_ph_n) return;      /* a free row */
+        g_ph_mac[put_str(g_ph_mac, 0, g_ph[i].mac)] = 0;
+        g_ph_sure = 0;
+        phone_show(app, "");
+        host_trigger(app, EVENT_PHONE);
+        return;
+    }
+    if (what == CPL_PHONES_SHOW || what == CPL_PHONES_OPEN) {
+        if (what == CPL_PHONES_OPEN) g_ph_note = 0;
+        phones_show(app, 0);
+        if (what == CPL_PHONES_OPEN) host_trigger(app, EVENT_PHONES);
+        return;
+    }
+    if (what == CPL_PHONES_ADD) {
+        if (bt_phones_ask(0) != 0) { phones_show(app, CPL_MSG_PHONE_DISCONNECT_FIRST); return; }
+        clog("phones: add");
+        phones_show(app, CPL_MSG_PHONES_ADDING);
+        do_connect(app, 0);
+        return;
+    }
+    if (what == CPL_PHONE_SHOW) { phone_show(app, ""); return; }
+    const bt_phone* p = phone_chosen();
+    if (!p) return;
+    if (what != CPL_PHONE_REMOVE) g_ph_sure = 0;
+    if (what == CPL_PHONE_MAIN) {
+        int ok = bt_phones_set_main(CPL_STATE_DIR, g_ph_mac, !p->main) == 0;
+        clog_val("phones: main phone changed, saved", ok);
+        phone_show(app, ok ? "" : CPL_MSG_PHONE_NOT_SAVED);
+    } else if (what == CPL_PHONE_CONNECT) {
+        if (p->here) { phone_show(app, CPL_MSG_PHONE_HERE_ALREADY); return; }
+        if (bt_phones_ask(g_ph_mac) != 0) { phone_show(app, CPL_MSG_PHONE_DISCONNECT_FIRST); return; }
+        clog("phones: connect now");
+        do_connect(app, 0);
+        host_trigger(app, EVENT_MAIN);
+    } else if (what == CPL_PHONE_REMOVE) {
+        if (p->here) { phone_show(app, CPL_MSG_PHONE_DISCONNECT_FIRST); return; }
+        if (!g_ph_sure) { g_ph_sure = 1; phone_show(app, ""); return; }
+        g_ph_sure = 0;
+        int ok = bt_phones_remove(CPL_STATE_DIR, g_ph_mac) == 0;
+        clog_val("phones: one removed, saved", ok);
+        phones_show(app, ok ? CPL_MSG_PHONE_REMOVED : CPL_MSG_PHONE_NOT_SAVED);
+        host_trigger(app, EVENT_PHONES);
+    }
+}
 static void hmi_on_keys(const unsigned* values, unsigned valid) {
     key_event(0, values, valid);
 }
@@ -4151,6 +4251,7 @@ static const cpl_hmi_ops kHmiOps = {
     &hmi_on_auto,
     &hmi_on_logs,
     &hmi_on_page_open,
+    &hmi_on_phones,
     &hmi_on_keys,
     &hmi_on_focus,
     &hmi_on_visible,

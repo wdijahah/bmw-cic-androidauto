@@ -105,6 +105,10 @@ holds only the button labels and the settings words; every other text is transla
 shown before libcicplay.so is loaded (for example "Corrupt Install") stays English. `plugin.log` is always English and
 records the CIC's language number (`mmi.language=`).
 
+## Phones
+
+**Apple CarPlay > Phones** lists the phones paired for wireless CarPlay, in the order they are called: the main phone (if one is chosen), then the one used last, then the rest. Press a phone to connect it now, make it the main phone or remove it; "Add a phone" calls nobody until a new one has paired. A phone that is removed must also forget the car before it can pair again. The list is `/mnt/hbdebug/cpl/state/bt_bonds.txt`. By cable the phone that is plugged in is used.
+
 ## Android Auto on the same CIC
 
 CarPlay and Android Auto (`../aa/`, installed by its own stick) can be used one after the other without a CIC reboot.

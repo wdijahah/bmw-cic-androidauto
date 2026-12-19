@@ -14,7 +14,20 @@
 extern "C" {
 #endif
 
-#define CPL_HMI_API_VERSION 1
+#define CPL_HMI_API_VERSION 2
+
+/* What on_phones is told: a page shown, or a button of the "Phones" pages pressed. */
+enum {
+    CPL_PHONES_SHOW,      /* the list is shown: fill it */
+    CPL_PHONES_OPEN,      /* the button on the CarPlay page */
+    CPL_PHONE_SHOW,       /* the page of one phone is shown */
+    CPL_PHONES_ADD,
+    CPL_PHONE_CONNECT,
+    CPL_PHONE_MAIN,
+    CPL_PHONE_REMOVE,
+    CPL_PHONE_ROW = 16    /* + the row */
+};
+#define CPL_PHONE_ROWS 6
 
 /* Callbacks provided by CPPlugin.so (NOR flash) to libcicplay.so's HMI module. */
 typedef struct cpl_hmi_host {
@@ -37,6 +50,7 @@ typedef struct cpl_hmi_ops {
     void (*on_auto)(void *app);
     void (*on_logs)(void *app, int on);
     void (*on_page_open)(void *app);
+    void (*on_phones)(void *app, int what); /* CPL_PHONE*_* */
     void (*on_keys)(const unsigned *values, unsigned valid);
     void (*on_focus)(int gained, int has_val);
     void (*on_visible)(int vis);

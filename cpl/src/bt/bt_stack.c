@@ -26,10 +26,12 @@
 #define HCI_OP_CREATE_CONN 0x0405u
 #define HCI_OP_DISCONNECT 0x0406u
 #define HCI_OP_ACCEPT_CONN 0x0409u
+#define HCI_OP_REJECT_CONN 0x040au
 #define HCI_OP_LINK_KEY_REPLY 0x040bu
 #define HCI_OP_LINK_KEY_NEG_REPLY 0x040cu
 #define HCI_OP_AUTH_REQUESTED 0x0411u
 #define HCI_OP_SET_CONN_ENCRYPT 0x0413u
+#define HCI_OP_REMOTE_NAME 0x0419u
 #define HCI_OP_IO_CAP_REPLY 0x042bu
 #define HCI_OP_USER_CFM_REPLY 0x042cu
 #define HCI_OP_PIN_CODE_NEG_REPLY 0x040eu
@@ -49,6 +51,7 @@
 #define HCI_EVT_CONN_REQUEST 0x04u
 #define HCI_EVT_DISCONN_COMPLETE 0x05u
 #define HCI_EVT_AUTH_COMPLETE 0x06u
+#define HCI_EVT_REMOTE_NAME 0x07u
 #define HCI_EVT_ENCRYPT_CHANGE 0x08u
 #define HCI_EVT_CMD_COMPLETE 0x0eu
 #define HCI_EVT_CMD_STATUS 0x0fu
@@ -74,12 +77,21 @@ static const uint8_t CARPLAY_EIR_UUID_LE[16] = {
 #define PAGE_AGAIN_MS 4000      /* a call that failed is made again: the first PAGE_OFTEN times after this, then */
 #define PAGE_SELDOM_MS 30000    /* after this. The phone may be away, or still hold a link that we lost. */
 #define PAGE_OFTEN 8
+#define PAGE_NEXT_MS 300       /* from a phone that did not answer to the next one in the list */
+#define SHUT_OUT_MS 15000      /* the connected phone has the Wi-Fi to itself this long to join it */
+#define ASKED_FOR_MS 60000     /* "connect this phone" and "add a phone" wait this long for the stack to start */
 
 struct bt_bond {
     uint8_t addr[6]; /* MSB first (AA:BB:CC:DD:EE:FF) */
     uint8_t key[16];
     uint8_t key_type;
     int manual_disconnect;
+    int no_iap2;         /* it connected and had no CarPlay for us: left alone until the next Connect */
+    int main;            /* called first (at most one) */
+    int used;            /* has run CarPlay here; an iPad can pair but never does */
+    int has_wifi;
+    uint8_t wifi[6];     /* its address on our Wi-Fi: iOS keeps one per network */
+    char name[BT_PHONE_NAME];
 };
 
 struct bt_stack {
@@ -112,7 +124,10 @@ struct bt_stack {
 
     /* Active ACL connection + L2CAP / SDP / RFCOMM */
     int connected;
-    int paging;
+    int paging;          /* our call to page_addr is out */
+    uint8_t page_addr[6];
+    int accepting;       /* accept_addr calls us and was let in */
+    uint8_t accept_addr[6];
     int outgoing;
     uint16_t acl_handle;
     uint8_t peer_addr[6]; /* MSB first */
@@ -127,6 +142,16 @@ struct bt_stack {
     int iap2_open_tries;
     int64_t page_at; /* when to call the phone again, 0: not */
     int page_fails, page_force;
+    int64_t connected_at;
+    int page_pos;        /* place in the calling order of the phone called last */
+    int gate;            /* the phone wanted first is being called: the other known ones wait */
+    int served;          /* iAP2 has been up on this link */
+    int move_on;         /* the link is dropped to call the next phone */
+    int add;             /* only a phone that is not in the list may come */
+    uint8_t once[6];     /* picked by hand: before everyone until a phone is here */
+    int has_once;
+    int held;            /* CarPlay runs with held_addr: no other phone may call in */
+    uint8_t held_addr[6];
 
     /* Held for all of the above: the event and ACL threads, and whoever writes to the RFCOMM stream. Recursive: an
      * incoming frame's answer is sent from inside its handler. It also keeps ACL writes one at a time. */
@@ -142,6 +167,16 @@ struct bt_stack {
     size_t reass_len;
     size_t reass_need;
 };
+
+/* The stack that runs, for the Phones page: it changes the list here while there is one, else in the file. What it asks
+ * for before the stack runs waits in g_once / g_add. Taken before a stack's own locks, never while holding one. */
+static pthread_mutex_t g_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct bt_stack *g_live;
+static char g_once[18];
+static int g_add;
+static int64_t g_asked_at = -ASKED_FOR_MS;
+
+static void page_next(struct bt_stack *bt);
 
 static uint16_t le16(const uint8_t *p)
 {
@@ -197,9 +232,12 @@ static void bonds_load(struct bt_stack *bt)
     if (!f)
         return;
     while (fgets(line, sizeof(line), f) && bt->nbonds < BT_MAX_BONDS) {
-        char mstr[24], kstr[40];
-        unsigned ktype = 0;
-        if (sscanf(line, "%23s %39s %u", mstr, kstr, &ktype) != 3 || strlen(kstr) != 32)
+        char mstr[24], kstr[40], wstr[24];
+        unsigned ktype = 0, is_main = 0, used = 1;
+        int at = 0;
+        /* Three fields until 2026.12.29; since then also main, used, Wi-Fi address, name. */
+        int got = sscanf(line, "%23s %39s %u %u %u %23s %n", mstr, kstr, &ktype, &is_main, &used, wstr, &at);
+        if (got < 3 || strlen(kstr) != 32)
             continue;
         struct bt_bond b;
         memset(&b, 0, sizeof(b));
@@ -217,6 +255,15 @@ static void bonds_load(struct bt_stack *bt)
         if (!ok)
             continue;
         b.key_type = (uint8_t)ktype;
+        b.used = 1;
+        if (got >= 6) {
+            b.main = is_main != 0;
+            b.used = used != 0;
+            b.has_wifi = parse_mac(wstr, b.wifi) == 0;
+            line[strcspn(line, "\r\n")] = '\0';
+            if (at > 0 && (size_t)at <= strlen(line))
+                snprintf(b.name, sizeof(b.name), "%s", line + at);
+        }
         bt->bonds[bt->nbonds++] = b;
     }
     fclose(f);
@@ -224,18 +271,20 @@ static void bonds_load(struct bt_stack *bt)
         LOGI(TAG, "loaded %d bonded Bluetooth device(s)", bt->nbonds);
 }
 
-static void bonds_save_locked(struct bt_stack *bt)
+/* The order in the file is the order of use: the phone that ran CarPlay last comes first. */
+static int bonds_save_locked(struct bt_stack *bt)
 {
-    char path[300];
+    char path[300], tmp[310];
     FILE *f;
     if (!bt->state_dir[0])
-        return;
+        return 0;
     mkdir(bt->state_dir, 0755);
     snprintf(path, sizeof(path), "%s/bt_bonds.txt", bt->state_dir);
-    f = fopen(path, "w");
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    f = fopen(tmp, "w");
     if (!f) {
-        LOGW(TAG, "cannot write %s", path);
-        return;
+        LOGW(TAG, "cannot write %s", tmp);
+        return -1;
     }
     for (int i = 0; i < bt->nbonds; i++) {
         char m[18];
@@ -243,9 +292,17 @@ static void bonds_save_locked(struct bt_stack *bt)
         fprintf(f, "%s ", m);
         for (int j = 0; j < 16; j++)
             fprintf(f, "%02x", bt->bonds[i].key[j]);
-        fprintf(f, " %u\n", (unsigned)bt->bonds[i].key_type);
+        char wifi[18] = "-";
+        if (bt->bonds[i].has_wifi)
+            fmt_mac(bt->bonds[i].wifi, wifi);
+        fprintf(f, " %u %u %u %s %s\n", (unsigned)bt->bonds[i].key_type, (unsigned)(bt->bonds[i].main != 0),
+                (unsigned)(bt->bonds[i].used != 0), wifi, bt->bonds[i].name);
     }
-    fclose(f);
+    if (fclose(f) != 0 || rename(tmp, path) != 0) { /* a full disk must not cost the phones already known */
+        LOGW(TAG, "cannot write %s", path);
+        return -1;
+    }
+    return 0;
 }
 
 static struct bt_bond *bond_find_locked(struct bt_stack *bt, const uint8_t addr[6])
@@ -256,6 +313,13 @@ static struct bt_bond *bond_find_locked(struct bt_stack *bt, const uint8_t addr[
     return NULL;
 }
 
+static void bond_front_locked(struct bt_stack *bt, struct bt_bond *b)
+{
+    struct bt_bond tmp = *b;
+    memmove(&bt->bonds[1], &bt->bonds[0], (size_t)(b - bt->bonds) * sizeof(bt->bonds[0]));
+    bt->bonds[0] = tmp;
+}
+
 static void bond_put_locked(struct bt_stack *bt, const uint8_t addr[6], const uint8_t key[16],
                             uint8_t key_type)
 {
@@ -264,22 +328,19 @@ static void bond_put_locked(struct bt_stack *bt, const uint8_t addr[6], const ui
         memcpy(b->key, key, 16);
         b->key_type = key_type;
         b->manual_disconnect = 0;
-        /* Move to index 0 (most recently used). */
-        struct bt_bond tmp = *b;
-        int idx = (int)(b - bt->bonds);
-        if (idx > 0) {
-            memmove(&bt->bonds[1], &bt->bonds[0], (size_t)idx * sizeof(bt->bonds[0]));
-            bt->bonds[0] = tmp;
+    } else { /* at the end: it moves to the front once it has run CarPlay */
+        if (bt->nbonds == BT_MAX_BONDS) {
+            int i = BT_MAX_BONDS - 1; /* full: the one not used for longest goes, never the main phone */
+            if (bt->bonds[i].main)
+                i--;
+            memmove(&bt->bonds[i], &bt->bonds[i + 1], (size_t)(bt->nbonds - 1 - i) * sizeof(bt->bonds[0]));
+            bt->nbonds--;
         }
-    } else {
-        if (bt->nbonds < BT_MAX_BONDS)
-            bt->nbonds++;
-        if (bt->nbonds > 1)
-            memmove(&bt->bonds[1], &bt->bonds[0], (size_t)(bt->nbonds - 1) * sizeof(bt->bonds[0]));
-        memset(&bt->bonds[0], 0, sizeof(bt->bonds[0]));
-        memcpy(bt->bonds[0].addr, addr, 6);
-        memcpy(bt->bonds[0].key, key, 16);
-        bt->bonds[0].key_type = key_type;
+        b = &bt->bonds[bt->nbonds++];
+        memset(b, 0, sizeof(*b));
+        memcpy(b->addr, addr, 6);
+        memcpy(b->key, key, 16);
+        b->key_type = key_type;
     }
     bonds_save_locked(bt);
 }
@@ -294,6 +355,66 @@ static void bond_drop_locked(struct bt_stack *bt, const uint8_t addr[6])
     memmove(b, b + 1, (size_t)(bt->nbonds - 1 - idx) * sizeof(*b));
     bt->nbonds--;
     bonds_save_locked(bt);
+}
+
+/* The order the phones are called in: the one picked by hand, the main phone, those that have run CarPlay (the last one
+ * first), the rest. idx: BT_MAX_BONDS places. */
+static int call_order_locked(const struct bt_stack *bt, int *idx)
+{
+    int n = 0;
+    for (int rank = 0; rank < 4; rank++)
+        for (int i = 0; i < bt->nbonds; i++) {
+            const struct bt_bond *b = &bt->bonds[i];
+            int r = bt->has_once && memcmp(b->addr, bt->once, 6) == 0 ? 0 : b->main ? 1 : b->used ? 2 : 3;
+            if (r == rank)
+                idx[n++] = i;
+        }
+    return n;
+}
+
+/* Whether this phone may call in now. Two links at once are more than this stack can keep apart, and a second phone's
+ * iAP2 would end the first one's CarPlay. */
+static int may_come_locked(struct bt_stack *bt, const uint8_t addr[6])
+{
+    int idx[BT_MAX_BONDS];
+    if (bt->held)
+        return memcmp(addr, bt->held_addr, 6) == 0;
+    if (bt->connected)
+        return memcmp(addr, bt->peer_addr, 6) == 0;
+    const struct bt_bond *b = bond_find_locked(bt, addr);
+    if (!b)
+        return 1; /* a new phone: it pairs */
+    if (bt->add || (b->no_iap2 && bt->nbonds > 1))
+        return 0;
+    if (bt->gate && call_order_locked(bt, idx) > 0)
+        return memcmp(addr, bt->bonds[idx[0]].addr, 6) == 0;
+    return 1;
+}
+
+/* The phone's UTF-8 name as the CIC's font and our 8-bit texts can show it: accents go, symbols are left out. */
+static void plain_name(const uint8_t *in, size_t len, char out[BT_PHONE_NAME])
+{
+    static const char latin1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+    static const char latin_a[] = "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+    size_t o = 0;
+    for (size_t i = 0; i < len && in[i] && o + 1 < BT_PHONE_NAME;) {
+        unsigned c = in[i++];
+        int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+        if (more) {
+            c &= 0x3fu >> more;
+            for (; more > 0 && i < len && (in[i] & 0xc0u) == 0x80u; more--)
+                c = c << 6 | (in[i++] & 0x3fu);
+            c = c == 0xa0 ? ' ' : c >= 0xc0 && c < 0x100 ? (unsigned char)latin1[c - 0xc0]
+                : c >= 0x100 && c < 0x180 ? (unsigned char)latin_a[c - 0x100]
+                : c == 0x2018 || c == 0x2019 ? '\'' : c == 0x2013 || c == 0x2014 ? '-' : 0;
+        }
+        if (c < 0x20 || c > 0x7e || (c == ' ' && (!o || out[o - 1] == ' ')))
+            continue;
+        out[o++] = (char)c;
+    }
+    while (o && out[o - 1] == ' ')
+        o--;
+    out[o] = '\0';
 }
 
 /* ---- HCI command helpers ---- */
@@ -347,6 +468,21 @@ static int hci_cmd_sync(struct bt_stack *bt, uint16_t opcode, const void *params
     bt->wait_cmd_op = -1;
     pthread_mutex_unlock(&bt->lock);
     return ok ? (int)got : -1;
+}
+
+static void hci_disconnect(struct bt_stack *bt, uint16_t handle)
+{
+    uint8_t p[3] = {(uint8_t)(handle & 0xffu), (uint8_t)(handle >> 8), 0x13}; /* Remote User Terminated Connection */
+    (void)hci_send_cmd(bt, HCI_OP_DISCONNECT, p, sizeof(p));
+}
+
+static void ask_name(struct bt_stack *bt)
+{
+    uint8_t p[10];
+    memset(p, 0, sizeof(p));
+    bd_to_le(bt->peer_addr, p);
+    p[6] = 0x02; /* Page Scan Repetition Mode R2 */
+    (void)hci_send_cmd(bt, HCI_OP_REMOTE_NAME, p, sizeof(p));
 }
 
 /* ---- ACL TX fragmentation ---- */
@@ -413,6 +549,8 @@ static void on_rfcomm_ready(void *user, struct cp_stream *stream)
     struct bt_stack *bt = user;
     bt->rfcomm_handed_out = 1;
     bt->iap2_open_at = 0;
+    bt->served = 1;
+    ask_name(bt);
     if (bt->cfg.on_rfcomm_ready)
         bt->cfg.on_rfcomm_ready(bt->cfg.user, stream, bt->peer_mac);
 }
@@ -518,6 +656,16 @@ static void reset_link_state(struct bt_stack *bt)
         bt->cfg.on_rfcomm_closed(bt->cfg.user, peer);
 }
 
+/* The phone called last did not answer: the next in the order soon, and the whole order again after a pause. */
+static void page_next(struct bt_stack *bt)
+{
+    int n = bt->nbonds > 0 ? bt->nbonds : 1;
+    int fails = ++bt->page_fails;
+    bt->page_at = mono_ms() + (fails == 0 || fails % n != 0 ? PAGE_NEXT_MS
+                               : fails / n <= PAGE_OFTEN    ? PAGE_AGAIN_MS
+                                                            : PAGE_SELDOM_MS);
+}
+
 /* ---- HCI event handler ---- */
 
 static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len)
@@ -552,8 +700,20 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         memcpy(p_le, p, 6);
         bd_from_le(p_le, p_msb);
         fmt_mac(p_msb, m);
-        LOGI(TAG, "incoming BT connection from %s (link_type=%u)", m, (unsigned)p[9]);
-        bt->outgoing = 0; /* also when our own call is on its way: this one comes first */
+        pthread_mutex_lock(&bt->lock);
+        int come = may_come_locked(bt, p_msb);
+        pthread_mutex_unlock(&bt->lock);
+        LOGI(TAG, "incoming BT connection from %s (link_type=%u)%s", m, (unsigned)p[9],
+             come ? "" : ": another phone is first, refused");
+        if (!come) {
+            uint8_t no[7];
+            memcpy(no, p_le, 6);
+            no[6] = 0x0d; /* rejected: limited resources */
+            (void)hci_send_cmd(bt, HCI_OP_REJECT_CONN, no, sizeof(no));
+            return;
+        }
+        bt->accepting = 1; /* also when our own call is on its way: the first link up is kept */
+        memcpy(bt->accept_addr, p_msb, 6);
         uint8_t reply[7];
         memcpy(reply, p_le, 6);
         reply[6] = 0x01; /* remain peripheral */
@@ -565,21 +725,40 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         bd_from_le(p + 3, p_msb);
         char m[18];
         fmt_mac(p_msb, m);
-        int ours = bt->paging && bt->outgoing;
-        bt->paging = 0;
+        int ours = bt->paging && memcmp(p_msb, bt->page_addr, 6) == 0;
+        int theirs = bt->accepting && memcmp(p_msb, bt->accept_addr, 6) == 0;
+        pthread_mutex_lock(&bt->lock);
+        int known = bond_find_locked(bt, p_msb) != NULL;
+        int other = (bt->connected && memcmp(p_msb, bt->peer_addr, 6) != 0) ||
+                    (bt->held && memcmp(p_msb, bt->held_addr, 6) != 0) || (bt->add && known);
+        pthread_mutex_unlock(&bt->lock);
+        if (theirs)
+            bt->accepting = 0;
+        if (ours) {
+            bt->paging = 0;
+            bt->gate = 0;
+        }
         if (status != 0) {
             LOGW(TAG, "BT connection to %s failed (status=0x%02x)", m, (unsigned)status);
-            if (!bt->connected)
-                bt->outgoing = 0;
-            if (ours && !bt->connected)
-                bt->page_at = mono_ms() + (++bt->page_fails <= PAGE_OFTEN ? PAGE_AGAIN_MS : PAGE_SELDOM_MS);
+            if (ours && !bt->connected && !bt->add && !bt->held)
+                page_next(bt);
             return;
         }
+        if (other) { /* our call was still out when another phone came or was chosen */
+            LOGI(TAG, "BT link to %s not wanted now: closed", m);
+            hci_disconnect(bt, handle);
+            return;
+        }
+        bt->gate = 0;
+        bt->outgoing = ours && !theirs;
         bt->page_at = 0;
         bt->page_fails = 0;
         LOGI(TAG, "BT ACL connected to %s handle=0x%04x (%s)", m, (unsigned)handle,
              bt->outgoing ? "outgoing" : "incoming");
         bt->connected = 1;
+        bt->connected_at = mono_ms();
+        bt->served = 0;
+        bt->has_once = 0;
         bt->acl_handle = handle;
         memcpy(bt->peer_addr, p_msb, 6);
         snprintf(bt->peer_mac, sizeof(bt->peer_mac), "%s", m);
@@ -600,8 +779,19 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         uint16_t handle = le16(p + 1) & 0x0fffu;
         LOGI(TAG, "BT ACL disconnected handle=0x%04x reason=0x%02x", (unsigned)handle,
              (unsigned)p[3]);
-        if (bt->connected && handle == bt->acl_handle)
+        if (bt->connected && handle == bt->acl_handle) {
+            int next = bt->move_on || (bt->outgoing && !bt->served); /* we called it and nothing came of it */
+            /* After the one just called, or from the top if this one came by itself or is no longer in the list. */
+            pthread_mutex_lock(&bt->lock);
+            int after = bt->outgoing && bond_find_locked(bt, bt->peer_addr) ? bt->page_pos : -1;
+            pthread_mutex_unlock(&bt->lock);
+            bt->move_on = 0;
             reset_link_state(bt);
+            if (next && !bt->held && !bt->add) {
+                bt->page_fails = after;
+                page_next(bt);
+            }
+        }
     } else if (code == HCI_EVT_AUTH_COMPLETE && plen >= 3) {
         uint8_t status = p[0];
         uint16_t handle = le16(p + 1) & 0x0fffu;
@@ -671,8 +861,22 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         fmt_mac(p_msb, m);
         pthread_mutex_lock(&bt->lock);
         bond_put_locked(bt, p_msb, p + 6, p[22]);
+        bt->add = 0;
         pthread_mutex_unlock(&bt->lock);
         LOGI(TAG, "saved Bluetooth link key for %s (type=%u)", m, (unsigned)p[22]);
+    } else if (code == HCI_EVT_REMOTE_NAME && plen >= 8) {
+        uint8_t p_msb[6];
+        char name[BT_PHONE_NAME];
+        bd_from_le(p + 1, p_msb);
+        plain_name(p + 7, plen - 7u, name);
+        pthread_mutex_lock(&bt->lock);
+        struct bt_bond *b = bond_find_locked(bt, p_msb);
+        if (p[0] == 0 && b && name[0] && strcmp(b->name, name) != 0) {
+            snprintf(b->name, sizeof(b->name), "%s", name);
+            (void)bonds_save_locked(bt);
+        }
+        pthread_mutex_unlock(&bt->lock);
+        LOGI(TAG, "the phone's name: status=0x%02x, %u characters", (unsigned)p[0], (unsigned)strlen(name));
     } else if (code == HCI_EVT_CMD_STATUS && plen >= 4) {
         uint8_t st = p[0];
         uint16_t op = le16(p + 2);
@@ -680,8 +884,8 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
             LOGW(TAG, "HCI cmd 0x%04x status=0x%02x", (unsigned)op, (unsigned)st);
         if (op == HCI_OP_CREATE_CONN && st != 0) {
             bt->paging = 0;
-            bt->outgoing = 0;
-            if (!bt->connected)
+            bt->gate = 0;
+            if (!bt->connected && !bt->add && !bt->held)
                 bt->page_at = mono_ms() + PAGE_AGAIN_MS;
         }
     }
@@ -742,6 +946,16 @@ static void iap2_open_tick(struct bt_stack *bt)
     if (++bt->iap2_open_tries > IAP2_OPEN_TRIES) {
         LOGW(TAG, "the phone's iAP2 service did not open in %d tries", IAP2_OPEN_TRIES);
         bt->iap2_open_at = 0;
+        ask_name(bt);
+        if (bt->nbonds > 1) { /* an iPad, or CarPlay is off on this phone: another one may be waiting */
+            pthread_mutex_lock(&bt->lock);
+            struct bt_bond *b = bond_find_locked(bt, bt->peer_addr);
+            if (b && !b->used)
+                b->no_iap2 = 1;
+            pthread_mutex_unlock(&bt->lock);
+            bt->move_on = 1;
+            hci_disconnect(bt, bt->acl_handle);
+        }
         return;
     }
     bt->iap2_open_at = now + IAP2_OPEN_AGAIN_MS;
@@ -919,6 +1133,14 @@ struct bt_stack *bt_stack_start(struct bt_hci_usb *usb, const struct bt_stack_cf
     pthread_condattr_destroy(&ca);
 
     bonds_load(bt);
+    pthread_mutex_lock(&g_live_lock);
+    if (mono_ms() - g_asked_at < ASKED_FOR_MS) {
+        bt->add = g_add;
+        bt->has_once = !g_add && parse_mac(g_once, bt->once) == 0;
+    }
+    g_add = 0;
+    g_once[0] = '\0';
+    pthread_mutex_unlock(&g_live_lock);
 
     if (pthread_create(&bt->evt_thread, NULL, evt_thread_main, bt) != 0)
         goto fail;
@@ -933,6 +1155,9 @@ struct bt_stack *bt_stack_start(struct bt_hci_usb *usb, const struct bt_stack_cf
         bt_stack_stop(bt);
         return NULL;
     }
+    pthread_mutex_lock(&g_live_lock);
+    g_live = bt;
+    pthread_mutex_unlock(&g_live_lock);
     return bt;
 
 fail:
@@ -948,8 +1173,13 @@ void bt_stack_stop(struct bt_stack *bt)
 {
     if (!bt)
         return;
+    pthread_mutex_lock(&g_live_lock);
+    if (g_live == bt)
+        g_live = NULL;
+    pthread_mutex_unlock(&g_live_lock);
     pthread_mutex_lock(&bt->link_lock);
     bt->page_at = 0;
+    bt->add = 1; /* nothing is called any more */
     pthread_mutex_unlock(&bt->link_lock);
     bt_stack_drop_link(bt);
     /* The reset must not overtake the goodbye: a phone that still holds this link refuses the next call (0x0b) until
@@ -993,16 +1223,21 @@ void bt_stack_bd_addr(const struct bt_stack *bt, uint8_t out[6])
 int bt_stack_page_bonded(struct bt_stack *bt, int force)
 {
     uint8_t target[6];
-    int found = 0;
-    if (!bt || bt->connected || bt->paging)
+    int found = 0, idx[BT_MAX_BONDS];
+    if (!bt || bt->connected || bt->paging || bt->add || bt->held)
         return -1;
     pthread_mutex_lock(&bt->lock);
     bt->page_force = force;
-    for (int n = 0; n < bt->nbonds && !found; n++) { /* each phone in turn, when the one before did not answer */
-        int i = (n + bt->page_fails) % bt->nbonds;
-        if (!force && bt->bonds[i].manual_disconnect)
+    int count = call_order_locked(bt, idx);
+    for (int n = 0; n < count && !found; n++) { /* each phone in turn, when the one before did not answer */
+        int pos = (n + bt->page_fails) % count;
+        const struct bt_bond *b = &bt->bonds[idx[pos]];
+        if ((!force && b->manual_disconnect) || b->no_iap2)
             continue;
-        memcpy(target, bt->bonds[i].addr, 6);
+        memcpy(target, b->addr, 6);
+        bt->page_pos = pos;
+        /* The first call goes to a phone the user chose: known phones that come by themselves wait that long. */
+        bt->gate = bt->page_fails == 0 && n == 0 && count > 1 && (b->main || bt->has_once);
         found = 1;
     }
     pthread_mutex_unlock(&bt->lock);
@@ -1019,13 +1254,13 @@ int bt_stack_page_bonded(struct bt_stack *bt, int force)
     p[11] = 0x00; /* Clock offset */
     p[12] = 0x01; /* Allow role switch */
     bt->paging = 1;
-    bt->outgoing = 1;
+    memcpy(bt->page_addr, target, 6);
     char m[18];
     fmt_mac(target, m);
     LOGI(TAG, "paging bonded iPhone %s", m);
     if (hci_send_cmd(bt, HCI_OP_CREATE_CONN, p, sizeof(p)) != 0) {
         bt->paging = 0;
-        bt->outgoing = 0;
+        bt->gate = 0;
         return -1;
     }
     return 0;
@@ -1035,11 +1270,7 @@ void bt_stack_drop_link(struct bt_stack *bt)
 {
     if (!bt || !bt->connected)
         return;
-    uint8_t p[3];
-    p[0] = (uint8_t)(bt->acl_handle & 0xffu);
-    p[1] = (uint8_t)(bt->acl_handle >> 8);
-    p[2] = 0x13; /* Remote User Terminated Connection */
-    (void)hci_send_cmd(bt, HCI_OP_DISCONNECT, p, sizeof(p));
+    hci_disconnect(bt, bt->acl_handle);
 }
 
 void bt_stack_mark_manual_disconnect(struct bt_stack *bt, const char *peer_mac)
@@ -1083,4 +1314,218 @@ int bt_stack_is_manually_disconnected(const struct bt_stack *bt, const char *pee
 int bt_stack_bond_count(const struct bt_stack *bt)
 {
     return bt ? bt->nbonds : 0;
+}
+
+/* ---- who may be here ---- */
+
+void bt_stack_hold(struct bt_stack *bt, const char *peer_mac)
+{
+    uint8_t addr[6];
+    if (!bt)
+        return;
+    int on = peer_mac && parse_mac(peer_mac, addr) == 0;
+    pthread_mutex_lock(&bt->lock);
+    if (on) {
+        memcpy(bt->held_addr, addr, 6);
+        bt->page_at = 0;
+    }
+    bt->held = on;
+    pthread_mutex_unlock(&bt->lock);
+}
+
+void bt_stack_mark_used(struct bt_stack *bt, const char *peer_mac)
+{
+    uint8_t addr[6];
+    if (!bt || parse_mac(peer_mac, addr) != 0)
+        return;
+    pthread_mutex_lock(&bt->lock);
+    struct bt_bond *b = bond_find_locked(bt, addr);
+    if (b && (!b->used || b != bt->bonds)) {
+        b->used = 1;
+        bond_front_locked(bt, b);
+        (void)bonds_save_locked(bt);
+    }
+    pthread_mutex_unlock(&bt->lock);
+}
+
+void bt_stack_learn_wifi(struct bt_stack *bt, const char *peer_mac, const uint8_t sta[6])
+{
+    uint8_t addr[6];
+    if (!bt || parse_mac(peer_mac, addr) != 0)
+        return;
+    pthread_mutex_lock(&bt->lock);
+    struct bt_bond *b = bond_find_locked(bt, addr);
+    if (b && (!b->has_wifi || memcmp(b->wifi, sta, 6) != 0)) {
+        for (int i = 0; i < bt->nbonds; i++)
+            if (bt->bonds[i].has_wifi && memcmp(bt->bonds[i].wifi, sta, 6) == 0)
+                bt->bonds[i].has_wifi = 0;
+        memcpy(b->wifi, sta, 6);
+        b->has_wifi = 1;
+        (void)bonds_save_locked(bt);
+    }
+    pthread_mutex_unlock(&bt->lock);
+}
+
+int bt_stack_peer_by_wifi(struct bt_stack *bt, const uint8_t sta[6], char out[18])
+{
+    int found = 0;
+    out[0] = '\0';
+    if (!bt)
+        return 0;
+    pthread_mutex_lock(&bt->lock);
+    for (int i = 0; i < bt->nbonds && !found; i++)
+        if (bt->bonds[i].has_wifi && memcmp(bt->bonds[i].wifi, sta, 6) == 0) {
+            fmt_mac(bt->bonds[i].addr, out);
+            found = 1;
+        }
+    pthread_mutex_unlock(&bt->lock);
+    return found;
+}
+
+int bt_stack_shut_out(struct bt_stack *bt, const char *session_peer, uint8_t out[][6], int max)
+{
+    uint8_t only[6];
+    int idx[BT_MAX_BONDS], any = 0, n = 0;
+    memset(only, 0, sizeof(only));
+    if (!bt)
+        return 0;
+    pthread_mutex_lock(&bt->lock);
+    if (session_peer && parse_mac(session_peer, only) == 0)
+        ;
+    else if (bt->connected) { /* not for long: an address learned wrongly must not keep the phone itself out */
+        memcpy(only, bt->peer_addr, 6);
+        any = mono_ms() - bt->connected_at > SHUT_OUT_MS;
+    } else if (bt->add)
+        ; /* none of the known ones */
+    else if (bt->gate && call_order_locked(bt, idx) > 0)
+        memcpy(only, bt->bonds[idx[0]].addr, 6);
+    else
+        any = 1;
+    for (int i = 0; !any && i < bt->nbonds && n < max; i++)
+        if (bt->bonds[i].has_wifi && memcmp(bt->bonds[i].addr, only, 6) != 0)
+            memcpy(out[n++], bt->bonds[i].wifi, 6);
+    pthread_mutex_unlock(&bt->lock);
+    return n;
+}
+
+/* ---- the Phones page ---- */
+
+/* The running stack, or one that only holds the list as it is in the file (phones_done frees it). */
+static struct bt_stack *phones_open(const char *state_dir)
+{
+    struct bt_stack *bt;
+    pthread_mutex_lock(&g_live_lock);
+    bt = g_live;
+    if (!bt && (bt = calloc(1, sizeof(*bt))) != NULL) {
+        pthread_mutex_init(&bt->lock, NULL);
+        snprintf(bt->state_dir, sizeof(bt->state_dir), "%s", state_dir);
+        bonds_load(bt);
+    }
+    if (!bt) {
+        pthread_mutex_unlock(&g_live_lock);
+        return NULL;
+    }
+    pthread_mutex_lock(&bt->lock);
+    return bt;
+}
+
+static void phones_done(struct bt_stack *bt)
+{
+    pthread_mutex_unlock(&bt->lock);
+    if (bt != g_live) {
+        pthread_mutex_destroy(&bt->lock);
+        free(bt);
+    }
+    pthread_mutex_unlock(&g_live_lock);
+}
+
+int bt_phones_list(const char *state_dir, struct bt_phone *out, int max)
+{
+    int idx[BT_MAX_BONDS], n;
+    struct bt_stack *bt = phones_open(state_dir);
+    if (!bt)
+        return 0;
+    n = call_order_locked(bt, idx);
+    for (int i = 0; i < n && i < max; i++) {
+        const struct bt_bond *b = &bt->bonds[idx[i]];
+        memset(&out[i], 0, sizeof(out[i]));
+        fmt_mac(b->addr, out[i].mac);
+        snprintf(out[i].name, sizeof(out[i].name), "%s", b->name);
+        out[i].main = b->main;
+        out[i].used = b->used;
+        out[i].here = bt->held ? memcmp(b->addr, bt->held_addr, 6) == 0
+                               : bt->connected && memcmp(b->addr, bt->peer_addr, 6) == 0;
+    }
+    phones_done(bt);
+    return n;
+}
+
+int bt_phones_set_main(const char *state_dir, const char *mac, int on)
+{
+    uint8_t addr[6];
+    int rc = -1;
+    struct bt_stack *bt = parse_mac(mac, addr) == 0 ? phones_open(state_dir) : NULL;
+    if (!bt)
+        return -1;
+    struct bt_bond *b = bond_find_locked(bt, addr);
+    if (b) {
+        for (int i = 0; i < bt->nbonds; i++)
+            bt->bonds[i].main = 0;
+        b->main = on != 0;
+        rc = bonds_save_locked(bt);
+    }
+    phones_done(bt);
+    return rc;
+}
+
+int bt_phones_remove(const char *state_dir, const char *mac)
+{
+    uint8_t addr[6];
+    int rc = -1;
+    struct bt_stack *bt = parse_mac(mac, addr) == 0 ? phones_open(state_dir) : NULL;
+    if (!bt)
+        return -1;
+    struct bt_bond *b = bond_find_locked(bt, addr);
+    if (b) {
+        memmove(b, b + 1, (size_t)(bt->nbonds - 1 - (int)(b - bt->bonds)) * sizeof(*b));
+        bt->nbonds--;
+        rc = bonds_save_locked(bt);
+    }
+    phones_done(bt);
+    return rc;
+}
+
+int bt_phones_ask(const char *mac)
+{
+    uint8_t addr[6];
+    int rc = 0;
+    if (mac && parse_mac(mac, addr) != 0)
+        return -1;
+    pthread_mutex_lock(&g_live_lock);
+    struct bt_stack *bt = g_live;
+    if (bt) {
+        pthread_mutex_lock(&bt->lock);
+        if (bt->held || bt->connected) {
+            rc = -1;
+        } else {
+            bt->add = !mac;
+            bt->has_once = mac != NULL;
+            if (mac) {
+                struct bt_bond *b = bond_find_locked(bt, addr);
+                if (b)
+                    b->no_iap2 = 0;
+                memcpy(bt->once, addr, 6);
+            }
+            bt->page_fails = bt->paging ? -1 : 0; /* page_next counts the call that is still out */
+            bt->page_force = 1;
+            bt->page_at = mac && !bt->paging ? mono_ms() : 0;
+        }
+        pthread_mutex_unlock(&bt->lock);
+    } else {
+        snprintf(g_once, sizeof(g_once), "%s", mac ? mac : "");
+        g_add = !mac;
+        g_asked_at = mono_ms();
+    }
+    pthread_mutex_unlock(&g_live_lock);
+    return rc;
 }

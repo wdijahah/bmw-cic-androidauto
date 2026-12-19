@@ -535,6 +535,17 @@ const char *ap_sta_gone_text(int why)
 /* Another station than the phone, while the phone is still here: refuse it (AP_STA_QUIET_MS). */
 static int refuse_other(struct ap_mlme *ap, const uint8_t *sta, uint64_t now_ms, const char *what)
 {
+    for (int i = 0; i < ap->shut_out_n; i++) {
+        if (memcmp(ap->shut_out[i], sta, 6) != 0)
+            continue;
+        ap->st.sta_refused++;
+        if (memcmp(ap->refused_mac, sta, 6) != 0) {
+            memcpy(ap->refused_mac, sta, 6);
+            LOGI(TAG, "%s from %02x:%02x:%02x:%02x:%02x:%02x refused (status 17): another phone has been chosen", what,
+                 sta[0], sta[1], sta[2], sta[3], sta[4], sta[5]);
+        }
+        return 1;
+    }
     if (!ap->sta_assoc || memcmp(ap->sta_mac, sta, 6) == 0)
         return 0;
     int handshaking = !ap->sta_authorized && now_ms - ap->sta_assoc_ms < AP_STA_QUIET_MS;
@@ -1242,6 +1253,20 @@ static void deauth_sta(struct ap_mlme *ap, uint16_t reason_code, int why)
 void ap_mlme_deauth_sta(struct ap_mlme *ap, uint16_t reason_code)
 {
     deauth_sta(ap, reason_code, AP_STA_GONE_STOP);
+}
+
+void ap_mlme_shut_out(struct ap_mlme *ap, uint8_t macs[][6], int n)
+{
+    if (!ap)
+        return;
+    ap->shut_out_n = n < AP_SHUT_OUT_MAX ? n : AP_SHUT_OUT_MAX;
+    memcpy(ap->shut_out, macs, (size_t)ap->shut_out_n * 6u);
+    memset(ap->refused_mac, 0, sizeof(ap->refused_mac));
+    for (int i = 0; i < ap->shut_out_n; i++)
+        if (ap->sta_assoc && memcmp(ap->shut_out[i], ap->sta_mac, 6) == 0) {
+            LOGI(TAG, "the associated phone makes room for the chosen one");
+            deauth_sta(ap, 5u /* AP cannot handle all associated stations */, AP_STA_GONE_STOP);
+        }
 }
 
 void ap_mlme_tick(struct ap_mlme *ap, uint64_t now_ms)
