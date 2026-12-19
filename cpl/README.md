@@ -92,16 +92,43 @@ See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:
 
 If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_home` binding stay stock CIC so you cannot be stranded without a CIC Main Menu button.
 
+## Settings on the CIC (Settings button)
+
+The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a blank line and the status line
+("Waiting" while there is nothing else to say). Settings opens a page with one row per setting and its current value;
+pushing a row opens that setting's choices with the current one marked (•), and pushing a choice picks it and goes back
+to the list, which shows the new value. Back goes up one page:
+
+| Row | Choices | File in `/mnt/hbdebug/cpl` | Takes effect |
+| --- | --- | --- | --- |
+| Max FPS | 10, 15, 20, 25, 30, 45, 60 | `maxfps.txt` | next Connect |
+| Audio buffer | 200, 300, 400, 500, 700, 1000 ms | `dra300_ms.txt` | next Connect |
+| Screen mirroring | On / Off | `mirror.on` | next Connect |
+| Steering wheel | Left / Right | `drive.txt` | next Connect |
+| Auto-open | On / Off | `autostart.off` | at once |
+| Logging | On / Off | `logs.on` | at once |
+
+The four files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
+under the list shows "Saved, from the next Connect" or "Not saved" when that is done. If auto-open cannot run, its row
+says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
+from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`)
+as the stick has them, removed when it has none; `drive.txt` and `logs.on` only when the stick has them. The pages are
+plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's title is its
+hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the English title in
+`text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
+
 ## Languages
 
-The CarPlay page follows the language set on the CIC: the button labels, the settings line under them and the status
-line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language: English).
-CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no HmiMain
-addresses are involved and every supported build gets it; a language change shows up while the page is open. Texts go
-to the CIC as UTF-16, so accents and Polish letters come out right.
+The CarPlay page follows the language set on the CIC: the button labels, the settings pages with their titles and the
+status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language:
+English). CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no
+HmiMain addresses are involved and every supported build gets it; a language change shows up while the page is open. It
+asks for the value when the page opens, on Connect and on the settings buttons, until the CIC has sent it once. Texts go
+to the CIC as UTF-16, so accents and Polish letters come out right (should HmiMain lack the functions for that, as
+Latin-1, with the Polish letters written without their accents).
 
 The English texts are in `src/cic/cpl_messages.h`, their translations in `src/cic/cpl_i18n.h`. CPPlugin.so (NOR flash)
-holds only the button labels and the settings words; every other text is translated by libcicplay.so, so a status
+holds only the button labels and the idle status "Waiting"; every other text is translated by libcicplay.so, so a status
 shown before libcicplay.so is loaded (for example "Corrupt Install") stays English. `plugin.log` is always English and
 records the CIC's language number (`mmi.language=`).
 

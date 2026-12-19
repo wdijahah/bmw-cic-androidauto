@@ -7,13 +7,12 @@
  *
  Code and plugin.log keep using the English of cpl_messages.h; a text is
  * only swapped when it goes to the page. Two groups: the button labels and
- * the settings words (kCplWords, by number, also in CPPlugin.so), and the
+ * the idle status (kCplWords, by number, also in CPPlugin.so), and the
  * status texts (kCplTr, by their English, libcicplay.so only). A status text
  * without a row stays English. A row whose English ends in %s matches every
  * text that starts like it, and the part that fills the %s is looked up too.
  *
- * UTF-8, no BOM. Short is better: the page cuts what does not fit (the
- * settings line under the buttons most of all). */
+ * UTF-8, no BOM. Short is better: the page cuts what does not fit. */
 #ifndef CPL_I18N_H
 #define CPL_I18N_H
 
@@ -35,24 +34,19 @@ static int cpl_lang_from_cic(int cic) {
     return cic >= 0 && cic < (int)sizeof kByCic ? kByCic[cic] : CPL_LANG_EN;
 }
 
-/* Group 1, in CPPlugin.so (NOR flash, so no pointers: one string) and in libcicplay.so: the four button labels
- * and the words of the settings line. A line per language (en first, then de fr it es nl pt pl), CPL_WORDS words
- * on each, in CPL_W_* order, separated by '|'. */
-enum {
-    CPL_W_BTN_CONNECT, CPL_W_BTN_DISCONNECT, CPL_W_BTN_AUTO, CPL_W_BTN_LOGS, CPL_W_SET_AUTO, CPL_W_SET_LOG,
-    CPL_W_ON, CPL_W_OFF, CPL_W_WAIT, CPL_W_CRASH, CPL_W_NO_HMI, CPL_W_NO_USB, CPL_W_PAUSE, CPL_WORDS
-};
+/* Group 1, in CPPlugin.so (NOR flash, so no pointers: one string) and in libcicplay.so: the three button labels
+ * and the status line while there is nothing to say. A line per language (en first, then de fr it es nl pt pl),
+ * CPL_WORDS words on each, in CPL_W_* order, separated by '|'. */
+enum { CPL_W_BTN_CONNECT, CPL_W_BTN_DISCONNECT, CPL_W_BTN_SETTINGS, CPL_W_IDLE, CPL_WORDS };
 static const char kCplWords[] =
-    CPL_MSG_BTN_CONNECT "|" CPL_MSG_BTN_DISCONNECT "|" CPL_MSG_BTN_AUTO "|" CPL_MSG_BTN_LOGS "|"
-    CPL_MSG_SET_AUTO "|" CPL_MSG_SET_LOG "|" CPL_MSG_SET_ON "|" CPL_MSG_SET_OFF "|" CPL_MSG_AUTO_WAIT "|"
-    CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "\n"   /* en */
-    "Verbinden|Trennen|Autostart|Protokolle|Autostart:| Protokoll:|ein|aus|wartet|Absturz|HMI fehlt|USB fehlt|Pause\n"   /* de */
-    "Connexion|Déconnexion|Ouverture auto|Journaux|Auto :| Journal :|oui|non|attente|plantage|HMI absent|USB absent|pause\n"   /* fr */
-    "Collega|Scollega|Avvio automatico|Registri|Avvio:| Registro:|sì|no|attesa|errore|HMI assente|USB assente|pausa\n"   /* it */
-    "Conectar|Desconectar|Autoinicio|Registros|Inicio:| Registro:|sí|no|espera|bloqueo|HMI ausente|USB ausente|pausa\n"   /* es */
-    "Verbinden|Loskoppelen|Auto-openen|Logbestanden|Auto:| Log:|aan|uit|wacht|crash|HMI ontbreekt|USB ontbreekt|pauze\n"   /* nl */
-    "Ligar|Desligar|Início auto|Registos|Início:| Registo:|sim|não|espera|falha|HMI ausente|USB ausente|pausa\n"   /* pt */
-    "Połącz|Rozłącz|Autostart|Logi|Autostart:| Logi:|wł.|wył.|czeka|awaria|brak HMI|brak USB|pauza\n";  /* pl */
+    CPL_MSG_BTN_CONNECT "|" CPL_MSG_BTN_DISCONNECT "|" CPL_MSG_BTN_SETTINGS "|" CPL_MSG_IDLE "\n"   /* en */
+    "Verbinden|Trennen|Einstellungen|Wartet\n"   /* de */
+    "Connexion|Déconnexion|Réglages|En attente\n"   /* fr */
+    "Collega|Scollega|Impostazioni|In attesa\n"   /* it */
+    "Conectar|Desconectar|Ajustes|En espera\n"   /* es */
+    "Verbinden|Loskoppelen|Instellingen|Wacht\n"   /* nl */
+    "Ligar|Desligar|Definições|Em espera\n"   /* pt */
+    "Połącz|Rozłącz|Ustawienia|Oczekiwanie\n";  /* pl */
 
 /* Appends word (CPL_W_*) in lang to out (at most cap - 1 bytes in all); returns the new length. */
 static unsigned cpl_word_put(char *out, unsigned len, unsigned cap, int word, int lang) {
@@ -70,8 +64,6 @@ static unsigned cpl_word_put(char *out, unsigned len, unsigned cap, int word, in
 struct cpl_tr { const char *en; const char *tr; };
 static const struct cpl_tr kCplTr[] = {
     /* the shim's own status texts (sent through libcicplay once it is loaded) */
-    {CPL_MSG_LOGS_ON, "Protokolle EIN|Journaux activés|Registri attivati|Registros activados|Logbestanden aan|Registos ativados|Logi: włączone"},
-    {CPL_MSG_LOGS_OFF, "Protokolle AUS|Journaux désactivés|Registri disattivati|Registros desactivados|Logbestanden uit|Registos desativados|Logi: wyłączone"},
     {CPL_MSG_LIB_MISSING, "Installation fehlerhaft|Installation endommagée|Installazione corrotta|Instalación corrupta|Installatie is beschadigd|Instalação corrompida|Instalacja uszkodzona"},
     {CPL_MSG_LIB_INCOMPATIBLE, "Installation passt nicht|Installation non prise en charge|Installazione non supportata|Instalación no admitida|Installatie niet ondersteund|Instalação não suportada|Instalacja nieobsługiwana"},
     /* starting */
@@ -169,6 +161,48 @@ static const struct cpl_tr kCplTr[] = {
     {CPL_MSG_RESULT_NO_AIRPLAY_WL, "iPhone hat sich nicht verbunden (WLAN)|L'iPhone ne s'est pas connecté (Wi-Fi)|L'iPhone non si è collegato (Wi-Fi)|El iPhone no se ha conectado (Wi-Fi)|iPhone maakte geen verbinding (wifi)|O iPhone não se ligou (Wi-Fi)|iPhone nie nawiązał połączenia (Wi-Fi)"},
     {CPL_MSG_RESULT_NO_AIRPLAY_USB, "iPhone hat sich nicht verbunden (USB)|L'iPhone ne s'est pas connecté (USB)|L'iPhone non si è collegato (USB)|El iPhone no se ha conectado (USB)|iPhone maakte geen verbinding (USB)|O iPhone não se ligou (USB)|iPhone nie nawiązał połączenia (USB)"},
 };
+
+/* Group 3, only in libcicplay.so: the settings pages (the Settings button). Laid out like group 1: a line per
+ * language (en de fr it es nl pt pl), CPL_S_WORDS words on each, in CPL_S_* order, separated by '|'. */
+enum {
+    CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_AUTO, CPL_S_DRIVE, CPL_S_LOGS, CPL_S_ON, CPL_S_OFF, CPL_S_LEFT,
+    CPL_S_RIGHT, CPL_S_NOTE, CPL_S_SAVED, CPL_S_NOT_SAVED, CPL_S_CRASH, CPL_S_NO_HMI, CPL_S_NO_USB, CPL_S_PAUSE, CPL_S_WORDS
+};
+static const char kCplSetWords[] =
+    CPL_MSG_S_FPS "|" CPL_MSG_S_AUDIO "|" CPL_MSG_S_MIRROR "|" CPL_MSG_S_AUTO "|" CPL_MSG_S_DRIVE "|" CPL_MSG_S_LOGS "|"
+    CPL_MSG_S_ON "|" CPL_MSG_S_OFF "|" CPL_MSG_S_LEFT "|" CPL_MSG_S_RIGHT "|" CPL_MSG_S_NOTE "|" CPL_MSG_S_SAVED "|"
+    CPL_MSG_S_NOT_SAVED "|" CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "\n"   /* en */
+    "Max. FPS|Audiopuffer|Bildschirmsynchronisierung|Autostart|Lenkrad|Protokolle|Ein|Aus|Links|Rechts|"
+    "FPS, Audiopuffer, Synchronisierung, Lenkrad: ab dem nächsten Verbinden|Gespeichert, ab dem nächsten Verbinden|"
+    "Nicht gespeichert|Absturz|HMI fehlt|USB fehlt|Pause\n"   /* de */
+    "FPS max.|Tampon audio|Recopie de l'écran|Ouverture auto|Volant|Journaux|Activé|Désactivé|À gauche|À droite|"
+    "FPS, tampon audio, recopie, volant : à la prochaine connexion|Enregistré, à la prochaine connexion|"
+    "Non enregistré|plantage|HMI absent|USB absent|pause\n"   /* fr */
+    "FPS max|Buffer audio|Duplica schermo|Avvio automatico|Volante|Registri|Attivo|Disattivo|A sinistra|A destra|"
+    "FPS, buffer audio, duplicazione, volante: dal prossimo collegamento|Salvato, dal prossimo collegamento|"
+    "Non salvato|errore|HMI assente|USB assente|pausa\n"   /* it */
+    "FPS máx.|Búfer de audio|Duplicar pantalla|Autoinicio|Volante|Registros|Activado|Desactivado|A la izquierda|"
+    "A la derecha|FPS, búfer de audio, duplicación, volante: desde la próxima conexión|"
+    "Guardado, desde la próxima conexión|No guardado|bloqueo|HMI ausente|USB ausente|pausa\n"   /* es */
+    "Max. FPS|Audiobuffer|Schermsynchronisatie|Auto-openen|Stuur|Logbestanden|Aan|Uit|Links|Rechts|"
+    "FPS, audiobuffer, synchronisatie, stuur: vanaf de volgende verbinding|Opgeslagen, vanaf de volgende verbinding|"
+    "Niet opgeslagen|crash|HMI ontbreekt|USB ontbreekt|pauze\n"   /* nl */
+    "FPS máx.|Buffer de áudio|Duplicação do ecrã|Início auto|Volante|Registos|Ligado|Desligado|À esquerda|À direita|"
+    "FPS, buffer de áudio, duplicação, volante: na próxima ligação|Guardado, na próxima ligação|"
+    "Não guardado|falha|HMI ausente|USB ausente|pausa\n"   /* pt */
+    "Maks. FPS|Bufor dźwięku|Dublowanie ekranu|Autostart|Kierownica|Logi|Włączone|Wyłączone|Po lewej|Po prawej|"
+    "FPS, bufor dźwięku, dublowanie, kierownica: od następnego połączenia|Zapisano, od następnego połączenia|"
+    "Nie zapisano|awaria|brak HMI|brak USB|pauza\n";   /* pl */
+
+/* Appends settings word (CPL_S_*) in lang to out (at most cap - 1 bytes in all); returns the new length. */
+static unsigned cpl_set_put(char *out, unsigned len, unsigned cap, int word, int lang) {
+    const char *s = kCplSetWords;
+    int skip = (lang > CPL_LANG_EN && lang < CPL_LANGS ? lang : CPL_LANG_EN) * CPL_S_WORDS + word;
+    for (; skip > 0 && *s; ++s)
+        if (*s == '|' || *s == '\n') --skip;
+    while (*s && *s != '|' && *s != '\n' && len + 1 < cap) out[len++] = *s++;
+    return len;
+}
 
 /* The row whose English is en, or 0. */
 static const struct cpl_tr *cpl_tr_row(const struct cpl_tr *rows, unsigned count, const char *en) {

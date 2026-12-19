@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define CPL_HMI_API_VERSION 1
+#define CPL_HMI_API_VERSION 2
 
 /* Callbacks provided by CPPlugin.so (NOR flash) to libcicplay.so's HMI module. */
 typedef struct cpl_hmi_host {
@@ -34,7 +34,6 @@ typedef struct cpl_hmi_ops {
     int version;
     void (*on_connect)(void *app);
     void (*on_disconnect)(void *app);
-    void (*on_auto)(void *app);
     void (*on_logs)(void *app, int on);
     void (*on_page_open)(void *app);
     void (*on_keys)(const unsigned *values, unsigned valid);

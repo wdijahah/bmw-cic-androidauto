@@ -3,7 +3,7 @@
  * aap_paths.h, with its own directory so both plugins can be installed side
  * by side. Written under CPL_DIR at runtime: logs (only while CPL_LOGS_ON
  * exists), the AirPlay pairing state (CPL_STATE_DIR), the mode file of the
- * plugin's Auto-open button (autostart.off) and the auto-open marker
+ * plugin's Auto-open setting (autostart.off) and the auto-open marker
  * (autostart.run, only around an automatic start). */
 #ifndef CPL_PATHS_H
 #define CPL_PATHS_H
@@ -121,7 +121,7 @@
  * in progress (created and fsync'ed before it, removed once the picture has
  * been on for CPL_AUTO_OK_MS or the session has ended); if the plugin finds it
  * when it arms, a crash happened during an automatic start and auto-open stays
- * off until the Auto-open button is pressed. */
+ * off until Auto-open is set to On. */
 #define CPL_AUTO_OFF CPL_DIR "/autostart.off"
 #define CPL_AUTO_MARK CPL_DIR "/autostart.run"
 #define CPL_AUTO_DELAY_S                                                       \

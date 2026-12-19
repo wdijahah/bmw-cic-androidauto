@@ -1,15 +1,27 @@
 <?xml version='1.0' encoding='utf-8'?>
-<!-- IDs must match CPPlugin.cpp. -->
+<!-- IDs must match CPPlugin.cpp; the settings pages' (5xx, 6xx) also cpl_hmi.cpp. -->
 <pluginApps>
   <pluginApp applicationType="Multimedia" applicationWeight="0" text="Apple CarPlay">
     <actions>
       <hmiAction id="303" target="20" />
       <raAction id="381" />
       <raAction id="387" />
-      <raAction id="389" />
-      <raAction id="304" />
       <hmiAction id="403" target="410" />
       <raAction id="411" />
+      <raAction id="520" /><raAction id="521" /><raAction id="522" /><raAction id="523" />
+      <raAction id="524" /><raAction id="525" /><raAction id="526" /><raAction id="527" />
+      <raAction id="528" /><raAction id="529" /><raAction id="530" /><raAction id="531" />
+      <raAction id="532" /><raAction id="533" /><raAction id="534" /><raAction id="535" />
+      <raAction id="536" /><raAction id="537" /><raAction id="538" /><raAction id="539" />
+      <raAction id="540" /><raAction id="541" /><raAction id="542" /><raAction id="543" />
+      <raAction id="544" /><raAction id="545" /><raAction id="546" /><raAction id="547" />
+      <hmiAction id="640" target="600" />
+      <hmiAction id="641" target="610" />
+      <hmiAction id="642" target="620" />
+      <hmiAction id="643" target="630" />
+      <hmiAction id="644" target="660" />
+      <hmiAction id="645" target="670" />
+      <hmiAction id="646" target="680" />
     </actions>
     <models>
       <raDataModel id="382" />
@@ -17,7 +29,15 @@
       <raDataModel id="440" />
       <raDataModel id="441" />
       <raDataModel id="442" />
-      <raDataModel id="443" />
+      <raDataModel id="550" /><raDataModel id="551" /><raDataModel id="552" /><raDataModel id="553" />
+      <raDataModel id="554" /><raDataModel id="555" /><raDataModel id="556" /><raDataModel id="557" />
+      <raDataModel id="558" /><raDataModel id="559" /><raDataModel id="560" /><raDataModel id="561" />
+      <raDataModel id="562" /><raDataModel id="563" /><raDataModel id="564" /><raDataModel id="565" />
+      <raDataModel id="566" /><raDataModel id="567" /><raDataModel id="568" /><raDataModel id="569" />
+      <raDataModel id="570" /><raDataModel id="571" /><raDataModel id="572" /><raDataModel id="573" />
+      <raDataModel id="574" /><raDataModel id="575" /><raDataModel id="576" /><raDataModel id="577" />
+      <raDataModel id="578" /><raDataModel id="579" /><raDataModel id="580" /><raDataModel id="581" />
+      <raDataModel id="582" /><raDataModel id="583" /><raDataModel id="584" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -26,10 +46,65 @@
         <components>
           <button id="21" action="381" text="Connect" model="440" />
           <button id="22" action="387" text="Disconnect" model="441" />
-          <button id="26" action="389" text="Auto-open" model="442" />
-          <button id="24" action="304" text="Logging" model="443" />
-          <label id="23" text="" model="382" />
+          <button id="28" action="520" text="Settings" model="442" />
           <label id="27" text="" model="386" />
+          <label id="23" text="" model="382" />
+        </components>
+      </hmiState>
+      <hmiState id="600" text="Settings" textModel="584">
+        <components>
+          <button id="601" action="521" text="" model="550" />
+          <button id="602" action="522" text="" model="551" />
+          <button id="603" action="523" text="" model="552" />
+          <button id="604" action="524" text="" model="553" />
+          <button id="605" action="525" text="" model="554" />
+          <button id="606" action="526" text="" model="555" />
+          <label id="607" text="" model="556" />
+        </components>
+      </hmiState>
+      <hmiState id="610" text="Max FPS" textModel="557">
+        <components>
+          <button id="612" action="527" text="" model="558" />
+          <button id="613" action="528" text="" model="559" />
+          <button id="614" action="529" text="" model="560" />
+          <button id="615" action="530" text="" model="561" />
+          <button id="616" action="531" text="" model="562" />
+          <button id="617" action="532" text="" model="563" />
+          <button id="618" action="533" text="" model="564" />
+        </components>
+      </hmiState>
+      <hmiState id="620" text="Audio buffer" textModel="565">
+        <components>
+          <button id="622" action="534" text="" model="566" />
+          <button id="623" action="535" text="" model="567" />
+          <button id="624" action="536" text="" model="568" />
+          <button id="625" action="537" text="" model="569" />
+          <button id="626" action="538" text="" model="570" />
+          <button id="627" action="539" text="" model="571" />
+        </components>
+      </hmiState>
+      <hmiState id="630" text="Screen mirroring" textModel="572">
+        <components>
+          <button id="632" action="540" text="" model="573" />
+          <button id="633" action="541" text="" model="574" />
+        </components>
+      </hmiState>
+      <hmiState id="660" text="Steering wheel" textModel="575">
+        <components>
+          <button id="662" action="542" text="" model="576" />
+          <button id="663" action="543" text="" model="577" />
+        </components>
+      </hmiState>
+      <hmiState id="670" text="Auto-open" textModel="578">
+        <components>
+          <button id="672" action="544" text="" model="579" />
+          <button id="673" action="545" text="" model="580" />
+        </components>
+      </hmiState>
+      <hmiState id="680" text="Logging" textModel="581">
+        <components>
+          <button id="682" action="546" text="" model="582" />
+          <button id="683" action="547" text="" model="583" />
         </components>
       </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
@@ -40,6 +115,13 @@
     <events>
       <actionEvent id="402" action="403" />
       <actionEvent id="406" action="303" />
+      <actionEvent id="650" action="640" />
+      <actionEvent id="651" action="641" />
+      <actionEvent id="652" action="642" />
+      <actionEvent id="653" action="643" />
+      <actionEvent id="654" action="644" />
+      <actionEvent id="655" action="645" />
+      <actionEvent id="656" action="646" />
     </events>
   </pluginApp>
 </pluginApps>
