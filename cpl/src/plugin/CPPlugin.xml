@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<!-- IDs must match CPPlugin.cpp; the settings pages' (5xx, 6xx) also cpl_hmi.cpp. -->
+<!-- IDs must match CPPlugin.cpp; the settings pages' (5xx, 6xx, 7xx) also cpl_hmi.cpp. -->
 <pluginApps>
   <pluginApp applicationType="Multimedia" applicationWeight="0" text="Apple CarPlay">
     <actions>
@@ -22,6 +22,10 @@
       <hmiAction id="644" target="660" />
       <hmiAction id="645" target="670" />
       <hmiAction id="646" target="680" />
+      <raAction id="700" /><raAction id="701" /><raAction id="702" /><raAction id="703" />
+      <raAction id="704" /><raAction id="705" />
+      <hmiAction id="740" target="720" />
+      <hmiAction id="741" target="730" />
     </actions>
     <models>
       <raDataModel id="382" />
@@ -38,6 +42,8 @@
       <raDataModel id="574" /><raDataModel id="575" /><raDataModel id="576" /><raDataModel id="577" />
       <raDataModel id="578" /><raDataModel id="579" /><raDataModel id="580" /><raDataModel id="581" />
       <raDataModel id="582" /><raDataModel id="583" /><raDataModel id="584" />
+      <raDataModel id="710" /><raDataModel id="711" /><raDataModel id="712" /><raDataModel id="713" />
+      <raDataModel id="714" /><raDataModel id="715" /><raDataModel id="716" /><raDataModel id="717" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -59,6 +65,8 @@
           <button id="604" action="524" text="" model="553" />
           <button id="605" action="525" text="" model="554" />
           <button id="606" action="526" text="" model="555" />
+          <button id="608" action="700" text="" model="710" />
+          <button id="609" action="701" text="" model="711" />
           <label id="607" text="" model="556" />
         </components>
       </hmiState>
@@ -107,6 +115,18 @@
           <button id="683" action="547" text="" model="583" />
         </components>
       </hmiState>
+      <hmiState id="720" text="Radio with CarPlay" textModel="712">
+        <components>
+          <button id="722" action="702" text="" model="713" />
+          <button id="723" action="703" text="" model="714" />
+        </components>
+      </hmiState>
+      <hmiState id="730" text="NAV opens CarPlay" textModel="715">
+        <components>
+          <button id="732" action="704" text="" model="716" />
+          <button id="733" action="705" text="" model="717" />
+        </components>
+      </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
         <properties><property id="26" value="2,0,8" /></properties>
         <components />
@@ -122,6 +142,8 @@
       <actionEvent id="654" action="644" />
       <actionEvent id="655" action="645" />
       <actionEvent id="656" action="646" />
+      <actionEvent id="750" action="740" />
+      <actionEvent id="751" action="741" />
     </events>
   </pluginApp>
 </pluginApps>

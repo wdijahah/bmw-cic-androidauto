@@ -111,6 +111,7 @@ enum {
     MODEL_GAP = 386,         /* the blank line between the buttons and the status */
     MODEL_BTN_FIRST = 440,   /* 440..442: button labels, in CPL_W_BTN_* order */
     ACTION_SET_FIRST = 520, ACTION_SET_COUNT = 28,   /* 520..547: Settings and its pages (cicplay_hmi_settings) */
+    ACTION_SET2_FIRST = 700, ACTION_SET2_COUNT = 6,  /* 700..705: two more rows and their pages, after them */
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
     CP_SCREEN = 410, CP_KEYS = 411,
     CP_EVENT_VISIBLE = 11, CP_PARAM_VISIBLE = 23,
@@ -622,9 +623,10 @@ static void sh_logs_toggle(void* obj) {
     }
     if (sh_hmi) sh_hmi->on_logs(obj, sh_logs);   /* redraws the settings list and returns to it */
 }
-/* The Settings button and its pages (CPPlugin.xml 520..547): all of it in libcicplay (cicplay_hmi_settings), loaded
- * here as Connect does. Each action's handler object is its own byte of sh_set_obj, so one stub tells them apart. */
-static unsigned char sh_set_obj[ACTION_SET_COUNT];
+/* The Settings button and its pages (CPPlugin.xml 520..547, then 700..705 as 28..33): all of it in libcicplay
+ * (cicplay_hmi_settings), loaded here as Connect does. Each action's handler object is its own byte of sh_set_obj, so
+ * one stub tells them apart. */
+static unsigned char sh_set_obj[ACTION_SET_COUNT + ACTION_SET2_COUNT];
 static bool onSetting(void* obj, const bmw::Parcel&) {
     void* app = sh_app;
     if (!app) return true;
@@ -784,7 +786,10 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     if (sh_logs) mkdir(CPL_LOGDIR, 0755);   /* not there before the first Connect: the lines below would be lost */
     sh_add(app, ACTION_CONNECT, &onConnect);
     sh_add(app, ACTION_DISCONNECT, &onDisconnect);
-    for (int i = 0; i < ACTION_SET_COUNT; ++i) { Handler h; h.object = &sh_set_obj[i]; h.stub = &onSetting; app->addHandler(ACTION_SET_FIRST + i, h); }
+    for (int i = 0; i < ACTION_SET_COUNT + ACTION_SET2_COUNT; ++i) {
+        Handler h; h.object = &sh_set_obj[i]; h.stub = &onSetting;
+        app->addHandler(i < ACTION_SET_COUNT ? ACTION_SET_FIRST + i : ACTION_SET2_FIRST + i - ACTION_SET_COUNT, h);
+    }
     key_handlers(app);
     ptt_stock_capture(dlopen(0, 2));
     location_init(app);

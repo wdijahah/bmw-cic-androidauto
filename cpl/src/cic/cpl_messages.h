@@ -44,6 +44,8 @@
 #define CPL_MSG_S_AUTO "Auto-open"
 #define CPL_MSG_S_DRIVE "Steering wheel"
 #define CPL_MSG_S_LOGS "Logging"
+#define CPL_MSG_S_KEEPPIC "Radio with CarPlay"   /* another audio source keeps CarPlay's picture (keeppic.on) */
+#define CPL_MSG_S_NAV "NAV opens CarPlay"       /* NAV outside CarPlay opens CarPlay Maps (buttons.txt nav_outside) */
 #define CPL_MSG_S_ON "On"
 #define CPL_MSG_S_OFF "Off"
 #define CPL_MSG_S_LEFT "Left"
