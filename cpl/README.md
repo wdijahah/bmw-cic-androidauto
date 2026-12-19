@@ -97,8 +97,10 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 The CarPlay page follows the language set on the CIC: the button labels, the settings line under them and the status
 line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language: English).
 CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no HmiMain
-addresses are involved and every supported build gets it; a language change shows up while the page is open. Texts go
-to the CIC as UTF-16, so accents and Polish letters come out right.
+addresses are involved and every supported build gets it; a language change shows up while the page is open. It asks for
+the value when the page opens and on Connect, until the CIC has sent it once. Texts go to the CIC as UTF-16, so accents
+and Polish letters come out right (should HmiMain lack the functions for that, as Latin-1, with the Polish letters
+written without their accents).
 
 The English texts are in `src/cic/cpl_messages.h`, their translations in `src/cic/cpl_i18n.h`. CPPlugin.so (NOR flash)
 holds only the button labels and the settings words; every other text is translated by libcicplay.so, so a status
