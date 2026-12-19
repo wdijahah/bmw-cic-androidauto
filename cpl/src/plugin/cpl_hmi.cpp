@@ -328,6 +328,7 @@ static int g_lib_ready = 0;
 #endif
 static volatile int g_cp_polling = 0;
 static volatile int g_live_disp = 0;      /* CarPlay video on screen */
+static void fs_off();                     /* page 410 back in its frame (popups.on); HMI thread */
 static volatile int g_live_user = 0;      /* user wants CarPlay on screen */
 static volatile int g_focus_left = 0;     /* picture left by a focus loss (MENU, PDC...) */
 static long g_live_disp_ms = 0;
@@ -1002,6 +1003,8 @@ static void l1_release(const char* why);
 static unsigned char g_menu_saved = 255;
 static long g_menu_last = 0;
 static unsigned long g_menu_hmi_seen = 0;   /* cicplay_l1_hmi_shows() at our last show */
+static int g_hmi_alpha = 0;                 /* the menu layer's alpha over CarPlay: 255 with popups.on, else 0 */
+static int menu_list_cid() { return g_hmi_alpha ? 256 : CPL_L1_CID_NONE; }
 static int text_ptr(unsigned long v) { return v >= 0x08000000UL && v < 0x09000000UL; }
 static LmgrShow lmgr_show_fn() {
     if (g_lmgr_show) return g_lmgr_show;
@@ -1210,6 +1213,8 @@ static void cam_event(void* app, unsigned e) {
 static int menu_hide() {
     if (!g_menu_hidden) {
         g_menu_hidden = 1; g_menu_idx = -1;
+        g_hmi_alpha = file_exists(CPL_POPUPS_ON) ? 255 : 0;
+        if (g_hmi_alpha) clog("popups.on: HMI menu layer kept over CarPlay");
         if (g_iba_mgr) {
             int i = menu_find_layer();
             unsigned long* vt = *(unsigned long**)g_iba_mgr;
@@ -1217,7 +1222,7 @@ static int menu_hide() {
                 typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
                 typedef void (*SetAlpha)(void*, unsigned, unsigned);
                 unsigned char a = 255; if (((GetAlpha)vt[lm_slot(15)])(g_iba_mgr, (unsigned)i, &a)) g_menu_saved = a;
-                ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
+                ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, (unsigned)g_hmi_alpha); g_menu_idx = i;
                 if (g_cam_b && !g_cam_b->need_tuiv) {   /* committed now on B1107, or HmiMain's next update would replace our list */
                     typedef void* (*Draw)(); void* draw = ((Draw)iba_a(0x08ae34e4UL))();
                     typedef int (*Begin)(void*); typedef void (*End)(void*); typedef void (*Commit)(void*);
@@ -1231,8 +1236,9 @@ static int menu_hide() {
     }
     LmgrShow f = lmgr_show_fn();
     if (g_cp_l1_hmi_shows) g_menu_hmi_seen = g_cp_l1_hmi_shows();
-    int cids[1] = {CPL_L1_CID_NONE}, rc = f ? f(cids, 1, 0) : -1;
-    if (f) clog_val("show list {29} (nothing of display 0 but L1): rc", rc); else clog("show list: lmgrShowDisplayables not found");
+    int cids[1] = {menu_list_cid()}, rc = f ? f(cids, 1, 0) : -1;
+    if (f) clog_val(g_hmi_alpha ? "show list {0x100} (the HMI over L1): rc" : "show list {29} (nothing of display 0 but L1): rc", rc);
+    else clog("show list: lmgrShowDisplayables not found");
     if (f && rc == 0) g_cp_l1_assert("own show");
     g_menu_last = mono_ms();
     return rc;
@@ -1244,7 +1250,7 @@ static void menu_hold(long now) {
         if (n == g_menu_hmi_seen) return;      /* no list of HmiMain's since ours: ours is still the one shown */
         g_menu_hmi_seen = n;
     }
-    g_menu_last = now; int cids[1] = {CPL_L1_CID_NONE}; g_lmgr_show(cids, 1, 0); g_menu_reasserts++;
+    g_menu_last = now; int cids[1] = {menu_list_cid()}; g_lmgr_show(cids, 1, 0); g_menu_reasserts++;
     g_cp_l1_assert("menu hold");
 }
 /* Every way the screen goes back to the HMI passes here first: L1 off and the capture bound back (idempotent). */
@@ -1949,6 +1955,7 @@ struct NativeBackend {
             clog("display ON"); cam_event(app, EVENT_OPEN_CP);
         } else if (g_live_disp && (str_eq(s, CPL_MSG_PLAYER_STOPPED) || str_eq(s, CPL_MSG_PLAYER_ERROR) || str_eq(s, CPL_MSG_PLAYER_STOPPING))) {
             g_live_disp = 0; clog("display OFF");
+            fs_off();
             tilt_release("display off");
             tui_keys_release("display off");
             if (g_live_user) cam_event(app, EVENT_MAIN);
@@ -3389,6 +3396,196 @@ static int tui_go_cic_home(const char* why) {
     ((SetActiveApp)fn)(mgr, CIC_APP_MAINMENU);
     return 1;
 }
+/* popups.on: while page 410 is shown it asks HmiMain for TERMINALUI_FULLSCREEN, the stock TUI's whole-screen mode, so
+ * the desktop puts no level column and title beside it. CPeerL6ToolTUIBackground is CPeerL6ToolBackground plus four
+ * CGfxBitmap members, the stock TUI's side panels: one method lays them out, one frees and one loads them, one passes
+ * the peer's alpha on to them, one paints them in full screen. HmiMain calls these through the class's second base,
+ * at +0x24, whose part of the vtable group (from word 61) holds thunks that move `this` back and jump to the method,
+ * so both parts are hooked; the hooks log their first calls and call the methods themselves, never a thunk: a thunk
+ * finds its method through r12, which must hold HmiMain's GOT, and here holds ours. With popups.on the base class's load runs (pictures not
+ * loaded); in full screen its paint does too, and the four pictures are set to alpha 0 (again after each alpha call).
+ * In full screen HmiMain hands MENU to the page too, so it does what buttons.txt says. */
+enum { FS_PAGE = 410, TUI_PROP_FULLSCREEN = 13, FS_SIZE_SLOT = 25, FS_BMP_ALPHA = 9, FS_TOP2 = 61 };
+enum { FS_LAYOUT, FS_FREE, FS_LOAD, FS_ALPHA, FS_PAINT, FS_SLOTS };
+/* [0] the primary part, [1] the second base's; from the vtable symbol (offset-to-top and typeinfo first) */
+static const int kFsSlot[2][FS_SLOTS] = {{26, 27, 28, 31, 42}, {117, 118, 119, 101, 72}};
+static const int kFsSame[2][FS_SLOTS][2] = {{{23, 29}, {23, 29}, {23, 29}, {30, 32}, {41, 44}},
+                                            {{116, 120}, {116, 120}, {116, 120}, {100, 102}, {71, 73}}};   /* the base's too */
+static const char* const kFsName[FS_SLOTS] = {"layout", "free", "load", "alpha", "paint"};
+struct FsState { int on; int looked; unsigned long* vt; long top2; unsigned long orig[2][FS_SLOTS];
+                 unsigned long base[FS_SLOTS]; int calls[FS_SLOTS]; unsigned long bmp_vptr; void* hidden; int pic_logs; };
+static FsState g_fs;
+typedef void (*ParcelFromBool)(void*, bool);
+typedef void (*ParcelDtor)(void*);
+typedef void (*SetPropertyFn)(void*, unsigned, unsigned, const void*);
+typedef void (*PeerFn)(void*, void*, void*, void*);
+typedef int (*PeerSizeFn)(void*);
+typedef void (*BmpAlphaFn)(void*, unsigned);
+static ParcelFromBool g_fs_parcel;
+static ParcelDtor g_fs_parcel_dtor;
+static SetPropertyFn g_fs_set;
+static int fs_hooked() { return g_fs.vt != 0; }
+static void fs_pic_log(const char* what, void* self, int v) {
+    if (g_fs.pic_logs >= 12) return;
+    g_fs.pic_logs++;
+    char t[120]; unsigned n = put_str(t, 0, "TUI background pictures: "); n = put_str(t, n, what);
+    n = put_str(t, n, " self="); n = put_hex(t, n, (unsigned long)self); n = put_str(t, n, " ");
+    n = put_int(t, n, v); t[n] = 0; clog(t);
+}
+/* The four pictures are the last four CGfxBitmap members, evenly spaced, inside the object's size (slot 25). */
+static int fs_pictures(void* self, unsigned char** out) {
+    if (!g_fs.bmp_vptr || !fs_hooked() || !self) return 0;
+    int size = ((PeerSizeFn)g_fs.vt[FS_SIZE_SLOT])(self);
+    if (size < 0x400 || size > 0x4000) { fs_pic_log("object size refused", self, size); return 0; }
+    const unsigned long* w = (const unsigned long*)self;
+    int at[4], n = 0;
+    for (int i = 0; i < size / 4; ++i) {
+        if (w[i] != g_fs.bmp_vptr) continue;
+        if (n == 4) { at[0] = at[1]; at[1] = at[2]; at[2] = at[3]; n = 3; }
+        at[n++] = i * 4;
+    }
+    int stride = n == 4 ? at[1] - at[0] : 0;
+    if (n != 4 || stride <= 0 || at[2] - at[1] != stride || at[3] - at[2] != stride || at[3] + stride > size) {
+        fs_pic_log("four pictures not found, members", self, n);
+        return 0;
+    }
+    for (int i = 0; i < 4; ++i) out[i] = (unsigned char*)self + at[i];
+    return 1;
+}
+static void fs_pictures_alpha(void* self, unsigned alpha) {
+    unsigned char* pic[4];
+    if (!fs_pictures(self, pic)) return;
+    for (int i = 0; i < 4; ++i) ((BmpAlphaFn)((*(unsigned long**)pic[i])[FS_BMP_ALPHA]))(pic[i], alpha);
+    fs_pic_log("alpha set to", self, (int)alpha);
+}
+static void fs_hide(void* self) {
+    if (!g_fs.on || self == g_fs.hidden) return;
+    fs_pictures_alpha(self, 0);
+    g_fs.hidden = self;
+}
+static void* fs_self(int part, void* obj) { return part ? (unsigned char*)obj + g_fs.top2 : obj; }
+static void fs_call(int i, int part, void* obj, void* a, void* b, void* c, int use_base) {
+    if (g_fs.calls[i] < 8) {
+        g_fs.calls[i]++;
+        char t[128]; unsigned n = put_str(t, 0, "TUI background "); n = put_str(t, n, kFsName[i]);
+        n = put_str(t, n, part ? " via +0x24: self=" : ": self="); n = put_hex(t, n, (unsigned long)fs_self(part, obj));
+        if (i == FS_PAINT && b) { n = put_str(t, n, " pass="); n = put_int(t, n, ((const unsigned char*)b)[9]); }
+        if (i == FS_ALPHA) { n = put_str(t, n, " alpha="); n = put_int(t, n, (int)(unsigned long)a); }
+        n = put_str(t, n, use_base ? " -> base class" : " -> own"); n = put_str(t, n, g_fs.on ? " (full screen)" : "");
+        t[n] = 0; clog(t);
+    }
+    ((PeerFn)(use_base ? g_fs.base[i] : g_fs.orig[0][i]))(fs_self(part, obj), a, b, c);
+}
+/* Free always runs the class's own: CGfxBitmap's release only resets the handle, so pictures never loaded are fine. */
+static void fs_hook(int i, int part, void* obj, void* a, void* b, void* c) {
+    void* self = fs_self(part, obj);
+    switch (i) {
+    case FS_LAYOUT: fs_call(i, part, obj, a, b, c, 0); fs_hide(self); break;
+    case FS_LOAD: fs_call(i, part, obj, a, b, c, file_exists(CPL_POPUPS_ON)); break;
+    case FS_ALPHA:
+        fs_call(i, part, obj, a, b, c, 0);
+        if (g_fs.on && self == g_fs.hidden) fs_pictures_alpha(self, 0);   /* the call has just given them the peer's */
+        break;
+    case FS_PAINT: fs_hide(self); fs_call(i, part, obj, a, b, c, g_fs.on); break;
+    default: fs_call(i, part, obj, a, b, c, 0);
+    }
+}
+#define FS_HOOK(name, i, part) static void name(void* o, void* a, void* b, void* c) { fs_hook(i, part, o, a, b, c); }
+FS_HOOK(fs_layout0, FS_LAYOUT, 0) FS_HOOK(fs_free0, FS_FREE, 0) FS_HOOK(fs_load0, FS_LOAD, 0)
+FS_HOOK(fs_alpha0, FS_ALPHA, 0) FS_HOOK(fs_paint0, FS_PAINT, 0)
+FS_HOOK(fs_layout1, FS_LAYOUT, 1) FS_HOOK(fs_free1, FS_FREE, 1) FS_HOOK(fs_load1, FS_LOAD, 1)
+FS_HOOK(fs_alpha1, FS_ALPHA, 1) FS_HOOK(fs_paint1, FS_PAINT, 1)
+#undef FS_HOOK
+static const unsigned long kFsHook[2][FS_SLOTS] = {
+    {(unsigned long)&fs_layout0, (unsigned long)&fs_free0, (unsigned long)&fs_load0, (unsigned long)&fs_alpha0,
+     (unsigned long)&fs_paint0},
+    {(unsigned long)&fs_layout1, (unsigned long)&fs_free1, (unsigned long)&fs_load1, (unsigned long)&fs_alpha1,
+     (unsigned long)&fs_paint1}
+};
+/* The GOT a method sets up in its prologue: mova @(d,pc),r0; mov.l @(d,pc),r12; add r0,r12. */
+static unsigned long fs_got(unsigned long fn) {
+    const unsigned short* h = (const unsigned short*)fn;
+    for (int k = 0; k + 2 < 16; ++k) {
+        if ((h[k] >> 8) != 0xc7 || (h[k + 1] >> 8) != 0xdc || h[k + 2] != 0x3c0c) continue;
+        unsigned long a0 = fn + 2 * k, a1 = a0 + 2;
+        unsigned long r0 = (a0 & ~3UL) + 4 + (h[k] & 0xff) * 4;
+        return r0 + *(const unsigned long*)((a1 & ~3UL) + 4 + (h[k + 1] & 0xff) * 4);
+    }
+    return 0;
+}
+/* Where a thunk of the second base goes: add #top,r4; mov.l @(d,pc),r3; add r12,r3; jmp @r3. */
+static unsigned long fs_thunk_target(unsigned long t, long top, unsigned long got) {
+    const unsigned short* h = (const unsigned short*)t;
+    if (h[0] != (0x7400 | (top & 0xff)) || (h[1] >> 8) != 0xd3 || h[2] != 0x33cc || h[3] != 0x432b) return 0;
+    unsigned long a = t + 2;
+    return got + *(const unsigned long*)((a & ~3UL) + 4 + (h[1] & 0xff) * 4);
+}
+/* Called at bind, before page 410 is first shown in this session. */
+static void fs_lookup() {
+    g_fs.looked = 1;
+    void* self = dlopen(0, 2);
+    if (!self) return;
+    g_fs_parcel = (ParcelFromBool)dlsym(self, "_ZN3bmw6ParcelC1Eb");
+    g_fs_parcel_dtor = (ParcelDtor)dlsym(self, "_ZN3bmw6ParcelD1Ev");
+    g_fs_set = (SetPropertyFn)dlsym(self, "_ZN3bmw9PluginApp11setPropertyEjjRKNS_6ParcelE");
+    if (!g_fs_parcel || !g_fs_parcel_dtor || !g_fs_set) clog("popups.on: Parcel(bool), ~Parcel or setProperty not found");
+    unsigned long* tui = (unsigned long*)dlsym(self, "_ZTV24CPeerL6ToolTUIBackground");
+    unsigned long* base = (unsigned long*)dlsym(self, "_ZTV21CPeerL6ToolBackground");
+    unsigned long* bmp = (unsigned long*)dlsym(self, "_ZTV10CGfxBitmap");
+    if (bmp && tui_code_ptr(bmp[2 + FS_BMP_ALPHA])) g_fs.bmp_vptr = (unsigned long)(bmp + 2);   /* objects point 8 in */
+    else clog("popups.on: CGfxBitmap's vtable not found: pictures not made transparent");
+    int ok = tui && base;
+    long top2 = ok ? (long)tui[FS_TOP2] : 0;
+    ok = ok && top2 == (long)base[FS_TOP2] && top2 >= -128 && top2 < 0;
+    for (int part = 0; ok && part < 2; ++part)
+        for (int i = 0; ok && i < FS_SLOTS; ++i) {
+            int k = kFsSlot[part][i], s0 = kFsSame[part][i][0], s1 = kFsSame[part][i][1];
+            ok = tui[s0] == base[s0] && tui[s1] == base[s1] && tui[k] != base[k] && tui_code_ptr(tui[k]) &&
+                 tui_code_ptr(base[k]);
+        }
+    unsigned long got = ok ? fs_got(tui[kFsSlot[0][FS_PAINT]]) : 0;
+    ok = ok && got && got == fs_got(base[kFsSlot[0][FS_PAINT]]);
+    for (int i = 0; ok && i < FS_SLOTS; ++i)   /* the hooks call the primary part's methods in place of these thunks */
+        ok = fs_thunk_target(tui[kFsSlot[1][i]], top2, got) == tui[kFsSlot[0][i]];
+    if (!ok) { clog("popups.on: the TUI background's vtable is not as expected: side panels stay"); return; }
+    g_fs.top2 = top2;
+    for (int part = 0; part < 2; ++part)
+        for (int i = 0; i < FS_SLOTS; ++i) {
+            g_fs.orig[part][i] = tui[kFsSlot[part][i]];
+            if (!part) g_fs.base[i] = base[kFsSlot[0][i]];
+        }
+    for (int part = 0; part < 2; ++part)
+        for (int i = 0; i < FS_SLOTS; ++i) tui[kFsSlot[part][i]] = kFsHook[part][i];   /* one aligned store each */
+    g_fs.vt = tui;
+    char t[112]; unsigned n = put_str(t, 0, "popups.on: TUI background hooked, vtable="); n = put_hex(t, n, (unsigned long)tui);
+    n = put_str(t, n, " paint="); n = put_hex(t, n, g_fs.orig[0][FS_PAINT]); n = put_str(t, n, " paint via +0x24=");
+    n = put_hex(t, n, g_fs.orig[1][FS_PAINT]); t[n] = 0; clog(t);
+}
+static void fs_unhook() {
+    if (!fs_hooked()) return;
+    for (int part = 0; part < 2; ++part)
+        for (int i = 0; i < FS_SLOTS; ++i)
+            if (g_fs.vt[kFsSlot[part][i]] == kFsHook[part][i]) g_fs.vt[kFsSlot[part][i]] = g_fs.orig[part][i];
+    g_fs.vt = 0;
+}
+static void fs_request(int on) {
+    if (!g_fs.looked) fs_lookup();
+    if (!g_app || !g_fs_parcel || !g_fs_parcel_dtor || !g_fs_set) return;
+    if (on) g_fs.on = 1;
+    unsigned long parcel[16];   /* bmw::Parcel is 20 bytes */
+    g_fs_parcel(parcel, on != 0);
+    g_fs_set(g_app, FS_PAGE, TUI_PROP_FULLSCREEN, parcel);
+    g_fs_parcel_dtor(parcel);
+    g_fs.on = on;
+    if (!on && g_fs.hidden) { fs_pictures_alpha(g_fs.hidden, 255); g_fs.hidden = 0; }
+    clog_val("popups.on: TERMINALUI_FULLSCREEN asked for, value", on);
+}
+static void fs_off() { if (g_fs.on) fs_request(0); }
+/* Only with a session: without one page 410 is the plugin's own page and needs its frame (and MENU alone would leave). */
+static void fs_visible(int vis) {
+    if (vis == 1 && !g_fs.on && g_cp_polling && file_exists(CPL_POPUPS_ON)) fs_request(1);
+    else if (vis == 0 && g_fs.on) fs_request(0);
+}
 static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int btn = cpl_button_from_tui_key(k);
@@ -4114,9 +4311,11 @@ static void hmi_on_focus(int gained, int has_val) {
 }
 static void hmi_on_visible(int vis) {
     visible_event(vis);
+    fs_visible(vis);
 }
 static void hmi_destroy() {
     keys_restore();
+    fs_unhook();
     tilt_release("plugin destroyed");
     tui_keys_release("plugin destroyed");
     auto_runtime_shutdown();
@@ -4174,6 +4373,8 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
 #ifndef CPL_HMI_HOST_TEST
     hmi_bind_cicplay();
     iba_capture_pu();
+    /* without popups.on nothing of HmiMain's is patched */
+    if (!g_fs.looked && file_exists(CPL_POPUPS_ON)) fs_lookup();
 #else
     if (!g_iba_marshal_ok) iba_capture_pu();
 #endif
