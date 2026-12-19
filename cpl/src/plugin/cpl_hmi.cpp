@@ -3064,7 +3064,11 @@ struct MflBtnState {
     int held_btn_p1;     /* AP_BUTTON_* + 1 sent down, 0 = none */
     int cic_home_armed;  /* fire CIC Home on release */
     int cic_down;        /* last value the original handler decoded (stock CIC) */
+    unsigned long ring_ms;   /* went down while a call rang: let go before CPL_RING_HOLD_MS accepts, later declines */
 };
+/* A ringing call and the telephone button: a short press accepts it, one held this long declines it (HID drop; the
+ * iPhone sends a declined call to voicemail). Decided when the button is let go. */
+enum { CPL_RING_HOLD_MS = 1500 };
 static const char kPttVtable[] = CPL_PTT_VTABLE_SYM;
 static const char kTelVtable[] = "_ZTVN22CPxyControlElementsMFL16CTelephoneButtonE";
 static MflBtnState g_ptt;
@@ -3128,9 +3132,8 @@ static void mfl_btn_press(MflBtnState* st, int btn_id, const char* tag) {
             if (rc == 0) st->held_btn_p1 = AP_BUTTON_CALL_END + 1;
             clog_btn_action(tag, "call_end", "down", rc);
         } else if (cs == CPL_CALL_RINGING) {
-            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_ACCEPT, 1);
-            if (rc == 0) st->held_btn_p1 = AP_BUTTON_CALL_ACCEPT + 1;
-            clog_btn_action(tag, "call_accept", "down", rc);
+            st->ring_ms = (unsigned long)mono_ms() | 1UL;
+            clog_btn_action(tag, "call ringing", "down (let go: accept, held: decline)", 0);
         } else if (act == CPL_ACT_CALL) {
             int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
             clog_btn_action(tag, "phone", "", rc);
@@ -3154,6 +3157,14 @@ static void mfl_btn_press(MflBtnState* st, int btn_id, const char* tag) {
     }
 }
 static void mfl_btn_up(MflBtnState* st, const char* tag) {
+    if (st->ring_ms) {
+        int decline = (unsigned long)mono_ms() - st->ring_ms >= (unsigned long)CPL_RING_HOLD_MS;
+        int btn = decline ? AP_BUTTON_CALL_END : AP_BUTTON_CALL_ACCEPT;
+        st->ring_ms = 0;
+        int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, btn, 1) : -1;
+        if (g_cp_input) g_cp_input(CICPLAY_IN_BUTTON, btn, 0);
+        clog_btn_action(tag, decline ? "call_decline (held)" : "call_accept", "up", rc);
+    }
     int do_cic_home = st->cic_home_armed;
     mfl_btn_release_held(st, tag, "key up");
     if (do_cic_home) {
