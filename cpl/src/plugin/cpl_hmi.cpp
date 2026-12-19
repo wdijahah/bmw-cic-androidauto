@@ -21,6 +21,7 @@ int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
 int unlink(const char*);
+int rename(const char*, const char*);
 int mkdir(const char*, int);
 int access(const char*, int);
 struct timespec { long tv_sec; long tv_nsec; };
@@ -45,6 +46,7 @@ int munmap(void*, unsigned int);
 int* __get_errno_ptr(void);
 }
 #define errno (*__get_errno_ptr())
+#define ENOENT 2
 #define ESRCH 3
 #define ECHILD 10
 #define EINTR 4
@@ -57,6 +59,7 @@ int* __get_errno_ptr(void);
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -130,7 +133,6 @@ int cicplay_call_state(void);
 namespace {
 enum {
     MODEL_STATUS = 382,
-    MODEL_SCREEN = 386,
     EVENT_OPEN_CP = 402, EVENT_MAIN = 406
 };
 #endif /* !CPL_HMI_HOST_TEST */
@@ -256,8 +258,9 @@ static void ui_send(void* a, unsigned m, const char* v, int remember) {
     if (!a || !g_host.ui) return;
     if (!v) v = "";
     if (m == MODEL_STATUS && remember) status_remember(v);
-    if (m != MODEL_STATUS || g_lang == CPL_LANG_EN) { g_host.ui(a, m, v); return; }
     char line[sizeof g_ui_status], part[200], out[640];
+    if (m == MODEL_STATUS && !*v) { out[cpl_word_put(out, 0, sizeof out, CPL_W_IDLE, g_lang)] = 0; g_host.ui(a, m, out); return; }
+    if (m != MODEL_STATUS || g_lang == CPL_LANG_EN) { g_host.ui(a, m, v); return; }
     copy_str(line, v, sizeof line);
     unsigned n = 0;
     for (const char* p = line; ; ) {
@@ -283,7 +286,18 @@ static int spawn(void* (*fn)(void*)) {
     if (rc == 0) pthread_detach(tid);
     return rc;
 }
-static void status_line(void* app);
+/* The newest status line again (page opened, language changed); again if another thread sent a newer one meanwhile. */
+static void status_resend(void* app) {
+    if (!app || !g_ui_mtx_ready) return;
+    char sent[sizeof g_ui_status], now[sizeof g_ui_status];
+    pthread_mutex_lock(g_ui_mtx); copy_str(now, g_ui_status, sizeof now); pthread_mutex_unlock(g_ui_mtx);
+    do {
+        copy_str(sent, now, sizeof sent);
+        ui_send(app, MODEL_STATUS, sent, 0);
+        pthread_mutex_lock(g_ui_mtx); copy_str(now, g_ui_status, sizeof now); pthread_mutex_unlock(g_ui_mtx);
+    } while (!str_eq(now, sent));
+}
+static void set_auto_changed();
 /* ---------------- libcicplay ---------------- */
 typedef int (*fn_int)(void);
 typedef void (*fn_void)(void);
@@ -539,9 +553,11 @@ static void key_event(int focus, const unsigned* values, unsigned valid) {
 /* Visibility of page 410 (component 410, event 11, parameter 23 = bool visible).
  * Emitted by CAbstractContainer::onContainerVisible on both B1009 (1-byte Parcel) and B1107 (Map Variant 19),
  * and NOT withheld on B1107 while videoBuildUp is blocked (unlike event 1 focus). */
+static void nav_note_cp_app();
 static void visible_event(int vis) {
     if (g_logs) clog_val("page 410 visible (-1 not known)", vis);
     if (vis < 0) return;
+    if (vis) nav_note_cp_app();
     if (!vis) { tilt_release("page hidden"); tui_keys_release("page hidden"); }
     if (cam_page_event(vis, 1)) return;
     if (g_live_disp) {
@@ -562,6 +578,7 @@ static void visible_event(int vis) {
 #include "ptt_stock.h"
 #include "mfl_roller.h"
 #include "tui_key_scan.h"
+#include "nav_key_scan.h"
 #include "cpl_buttons.h"
 #include "hsct_resolve.h"
 /* HmiMain build profile (iba_profiles.h). 0 until iba_profile_select() found one;
@@ -1873,6 +1890,21 @@ static void prompt_tick(void* app, long now) {
  * connection table: bg_tick ends the display) or the session ends. Without that (0x80 not listed yet or gone) MENU stops
  * the display. */
 static int bg_audio_ok() { return media_held() && g_ent_seen && !ent_taken(); }
+/* keeppic.on (test switch, CPL_KEEPPIC_ON): another source picked while playing keeps the player (bg_tick), its picture
+ * hidden and shown as for background audio, with no 0x80 of our own: g_foreign. MEDIA on the CarPlay page sets
+ * g_foreign_back; foreign_tick then asks for 0x80 again (as after voice) and resumes the media paused at the switch. */
+static int g_keeppic = 0, g_foreign = 0, g_foreign_back = 0, g_foreign_paused = 0;
+static void foreign_reset() { g_foreign = 0; g_foreign_back = 0; g_foreign_paused = 0; }
+/* HMI thread: a press and release of a media key, to the phone. */
+static int foreign_media_key(int button, const char* what) {
+    int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, button, 1) : -1;
+    if (rc == 0) g_cp_input(CICPLAY_IN_BUTTON, button, 0);
+    clog_val(what, rc);
+    return rc;
+}
+/* Leaving the page hides the picture (the player goes on) instead of stopping: 0x80 ours and listed, or, with
+ * keeppic.on, granted to us even though another source has taken its place. */
+static int bg_keep_ok() { return bg_audio_ok() || (g_keeppic && media_held()); }
 /* HMI thread, player playing: picture off, everything else kept. */
 static int disp_hide() {
     if (!g_iba_layer || !g_iba_mgr || g_disp_hidden) return 0;
@@ -2050,12 +2082,36 @@ static int ent_lost(long now) {
     if (ent_other_listed() == 1) ++g_ent_other; else g_ent_other = 0;
     return g_ent_other >= 2 || (unsigned long)(now - g_ent_gone_ms) > 3000UL;
 }
+/* HMI thread, keeppic.on, player playing under another source: 0x80 listed again (our request granted, or CarPlay's
+ * source picked in the CIC) ends it and resumes the media; else MEDIA's request for 0x80, when the proxy is free. */
+static void foreign_tick(long now) {
+    if (ent_listed() == 1) {
+        int paused = g_foreign_paused;
+        foreign_reset();
+        g_ent_seen = 1; g_ent_gone_ms = 0; g_ent_other = 0;
+        clog("keeppic: 0x80 listed again -> CarPlay's sound back");
+        if (paused) foreign_media_key(AP_BUTTON_PLAY, "keeppic: media play to the phone, rc");
+        return;
+    }
+    if (!g_foreign_back || !voice_lib() || g_v.st != V_IDLE || !g_iba.ready || g_iba_suspended || g_iba.pending() ||
+        prompt_in_flight() || g_iba.stopping) return;
+    g_foreign_back = 0;
+    clog("keeppic: MEDIA -> request audio 0x80 again");
+    if (!voice_issue(V_MEDIA, CONN_ENT, now)) clog("keeppic: the 0x80 request was not sent");
+}
 static void bg_tick(void* app, NativeBackend& b, long now) {
     if (g_auto_player.phase == AUTO_STARTING && ent_listed() == 1) g_ent_seen = 1;
     if (g_auto_player.phase != AUTO_PLAYING) { g_show_pending = 0; return; }
-    if (ent_lost(now)) {
-        clog("another audio source picked in the CIC -> close CarPlay's display and audio");
-        g_show_pending = 0; g_auto_player.stop(b, now); return;
+    if (g_foreign) foreign_tick(now);
+    else if (ent_lost(now)) {
+        if (!(g_keeppic && media_held())) {
+            clog("another audio source picked in the CIC -> close CarPlay's display and audio");
+            g_show_pending = 0; g_auto_player.stop(b, now); return;
+        }
+        g_foreign = 1;
+        clog(g_disp_hidden ? "keeppic: another audio source picked in the CIC -> CarPlay's display kept (hidden)"
+                           : "keeppic: another audio source picked in the CIC -> CarPlay's display kept (shown)");
+        g_foreign_paused = foreign_media_key(AP_BUTTON_PAUSE, "keeppic: media pause to the phone, rc") == 0;
     }
     if (!g_disp_hidden) g_show_pending = 0;
     else if (g_show_pending && disp_show(app, now)) g_show_pending = 0;
@@ -2081,6 +2137,11 @@ static int ent_clear(void* app, long now) {
 }
 /* HMI thread: a display start. While 0x31 is ours the picture comes first and 0x80 after the release (voice_tick). */
 static void display_begin(NativeBackend& b, long now) {
+    if (!g_auto_player.active()) {
+        foreign_reset();
+        g_keeppic = file_exists(CPL_KEEPPIC_ON);
+        if (g_keeppic) clog("keeppic.on: another audio source keeps CarPlay's display (test switch)");
+    }
     if (!g_auto_player.begin(b, 0, now) || g_v.st != V_ON) return;
     g_iba.audio_later = 1; clog("display start while 0x31 is in use: picture first, audio 0x80 after it");
 }
@@ -2098,9 +2159,9 @@ static void handle_phone_request_ui(void* app, NativeBackend& b, long now) {
     }
     int phase = g_auto_player.phase;
     g_show_pending = 0;
-    if (phase == AUTO_PLAYING && bg_audio_ok() && (g_disp_hidden || disp_hide())) {}
+    if (phase == AUTO_PLAYING && bg_keep_ok() && (g_disp_hidden || disp_hide())) {}
     else if (phase == AUTO_STARTING || phase == AUTO_PLAYING) {
-        clog(bg_audio_ok() ? "phone requestUI: picture could not be hidden -> stop display"
+        clog(bg_keep_ok() ? "phone requestUI: picture could not be hidden -> stop display"
                            : "phone requestUI: no audio source of our own -> stop display");
         g_v.begin_wait = 0; g_auto_player.stop(b, now);
     }
@@ -2140,9 +2201,9 @@ static void auto_tick(void* app) {
         if (command == 6 || (command == 1 && (phase == AUTO_STARTING || phase == AUTO_PLAYING))) {}
         else if (command == 5) {
             g_show_pending = 0;
-            if (phase == AUTO_PLAYING && bg_audio_ok() && (g_disp_hidden || disp_hide())) {}
+            if (phase == AUTO_PLAYING && bg_keep_ok() && (g_disp_hidden || disp_hide())) {}
             else if (phase == AUTO_STARTING || phase == AUTO_PLAYING) {
-                clog(bg_audio_ok() ? "leave: picture could not be hidden -> stop display" : "leave: no audio source of our own -> stop display");
+                clog(bg_keep_ok() ? "leave: picture could not be hidden -> stop display" : "leave: no audio source of our own -> stop display");
                 g_v.begin_wait = 0; g_auto_player.stop(b, now);
             } else g_disp_closed = 1;   /* nothing running: the poll thread goes idle */
         }
@@ -2167,6 +2228,8 @@ static void auto_tick(void* app) {
         int ph = g_auto_player.phase;
         if ((s_prev == AUTO_STARTING || s_prev == AUTO_PLAYING || s_prev == AUTO_STOPPING) && !g_auto_player.active()) {
             g_disp_closed = 1; g_disp_hidden = 0; g_show_pending = 0;
+            if (g_foreign) clog("keeppic: player ended under another source");
+            foreign_reset();
             if (!g_cp_polling) close_shown(app);   /* the session's thread, which shows the status, has ended */
         }
         s_prev = ph;
@@ -2467,7 +2530,7 @@ static void* cp_poll_thread(void*) {
         } else if (!want && live_req && !hidden_req) {
             /* Background audio: hide the picture and keep the sound if the CIC gave us an
                audio source (auto_tick decides again on the HMI thread and stops if not). */
-            if (bg_audio_ok()) { hidden_req = 1; clog("user left CarPlay -> hide picture, keep audio"); auto_request(5); }
+            if (bg_keep_ok()) { hidden_req = 1; clog("user left CarPlay -> hide picture, keep audio"); auto_request(5); }
             else { live_req = 0; clog("user left CarPlay -> stop display"); auto_request(4); }
         }
         if (g_ao_running && g_live_disp && g_session_shown && (unsigned long)(mono_ms() - g_live_disp_ms) > (unsigned long)CPL_AUTO_OK_MS) ao_done(1);
@@ -2550,21 +2613,7 @@ static int do_connect(void* app, int automatic) {
     clog(automatic ? "auto-open: Connect" : "Connect pressed");
     return 1;
 }
-/* The settings line, short because the page cuts it off: "Auto:on Log:on" = auto-open, logging. Every setting is always shown
- * (drive.txt, set from the stick, is intentionally omitted). Refreshed when the page opens, on Connect and after every button press. */
-static void status_line(void* app) {
-    /* AO_*: starting, on, off, crash during an auto start, HmiMain not supported, no USB watch, paused (starts failed) */
-    static const unsigned char kAuto[7] = {CPL_W_WAIT, CPL_W_ON, CPL_W_OFF, CPL_W_CRASH, CPL_W_NO_HMI, CPL_W_NO_USB, CPL_W_PAUSE};
-    int s = g_ao_state;
-    /* in another language the words are longer than CPL_SETTINGS_LINE_MAX allows for: the buffer has room to spare */
-    int l = g_lang;
-    char b[CPL_SETTINGS_LINE_MAX + 64]; unsigned n = cpl_word_put(b, 0, sizeof b, CPL_W_SET_AUTO, l);
-    n = cpl_word_put(b, n, sizeof b, kAuto[s >= 0 && s < 7 ? s : 0], l);
-    n = cpl_word_put(b, n, sizeof b, CPL_W_SET_LOG, l); n = cpl_word_put(b, n, sizeof b, g_logs ? CPL_W_ON : CPL_W_OFF, l);
-    b[n] = 0;
-    ui(app, MODEL_SCREEN, b);
-}
-static volatile int g_ao_off = 0;          /* autostart.off exists (read at arm, kept by the button) */
+static volatile int g_ao_off = 0;          /* autostart.off exists (read at arm, kept by the settings page) */
 static volatile int g_ao_crash = 0;        /* autostart.run was found at arm */
 static volatile int g_ao_lib_failed = 0;   /* libcicplay or (io-usb up) its USB watch did not come up */
 static volatile int g_ao_usb_tries = 0;    /* failed USB watches in a row while io-usb is up */
@@ -2832,6 +2881,7 @@ static void key_forward(int v) {
 /* ---------------- configurable button mappings (CPLSET/buttons.txt) ---------------- */
 static CplButtonConfig g_btn_cfg;
 static int g_btn_cfg_init = 0;
+static int g_btn_loaded = 0;   /* buttons.txt read since the plugin started (buttons_load) */
 static const CplButtonConfig* btn_cfg() {
     if (!g_btn_cfg_init) { cpl_buttons_defaults(&g_btn_cfg); g_btn_cfg_init = 1; }
     return &g_btn_cfg;
@@ -2846,6 +2896,7 @@ static void btn_cfg_on_err(void*, unsigned line_no, int err, const char* key, co
 static void buttons_load() {
     cpl_buttons_defaults(&g_btn_cfg);
     g_btn_cfg_init = 1;
+    g_btn_loaded = 1;
     int fd = open(CPL_BUTTONS_TXT, 0 /* O_RDONLY */, 0);
     if (fd < 0) {
         if (g_logs) clog("buttons: defaults (no " CPL_BUTTONS_TXT ")");
@@ -2871,6 +2922,7 @@ static void buttons_load() {
             n = put_str(b, n, " "); n = put_str(b, n, cpl_button_name(i));
             n = put_str(b, n, "="); n = put_str(b, n, cpl_action_name(g_btn_cfg.action[i]));
         }
+        if (n + 32 < sizeof b) { n = put_str(b, n, " nav_outside="); n = put_str(b, n, cpl_action_name(g_btn_cfg.nav_outside)); }
         b[n] = 0; clog(b);
     }
     if (g_btn_cfg.action[CPL_BTN_MENU] != CPL_ACT_STOCK && !cpl_button_has_cic_home(&g_btn_cfg)) {
@@ -3339,15 +3391,30 @@ struct TuiKeyState {
     unsigned long* slot;
     unsigned long get_appmgr;
     unsigned long appmgr_vptr;
+    unsigned long set_fn;    /* HmiMain's setActiveApp (vtable +0x14) as checked, also while nav_mm's hook is in it */
+    unsigned long ctrl_ev;   /* CHmiMainMenuL6::controllerEvent, for nav_key_scan */
     int appmgr_ok;
 };
 struct TuiKeySlot {
     int swallowed;       /* press consumed by CarPlay (also consume release) */
     int held_btn_p1;     /* AP_BUTTON_* + 1 sent down, 0 = none */
     int cic_home_armed;  /* fire tui_go_cic_home() on release */
+    int outside_armed;   /* nav_outside: open CarPlay's page on release */
 };
 static TuiKeyState g_tk;
 static TuiKeySlot g_tui_slots[CPL_BTN_TUI_COUNT];
+/* nav_outside from the main menu (nav_mm_*, after tui_key_restore). */
+static int nav_mm_set_hook(void* self, int app);
+struct NavMmState {
+    unsigned long orig;               /* what the entry held (HmiMain's setActiveApp); kept after restore */
+    unsigned long* slot;              /* _ZTV22CHmiApplicationManager + 0x1c while hooked */
+    unsigned long ra[NAV_MAX_SITES];  /* return addresses of the NAV function's setActiveApp calls */
+    int app[NAV_MAX_SITES];           /* the application each one opens */
+    int nsites, scanned;
+};
+static NavMmState g_nm;
+static volatile long g_nm_last_ms = 0;  /* mono_ms of the last NAV taken from the main menu, 0 none */
+static volatile long g_nm_eat_ms = 0;   /* same, until NAV's release: its repeats and release are not CarPlay's */
 static int g_tk_appmgr_ready() { return g_tk.appmgr_ok; }
 static void tui_keys_release(const char* why) {
     for (int i = 0; i < CPL_BTN_TUI_COUNT; ++i) {
@@ -3355,6 +3422,7 @@ static void tui_keys_release(const char* why) {
         g_tui_slots[i].swallowed = 0;
         g_tui_slots[i].held_btn_p1 = 0;
         g_tui_slots[i].cic_home_armed = 0;
+        g_tui_slots[i].outside_armed = 0;
         if (!held) continue;
         int btn = held - 1;
         int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, btn, 0) : -1;
@@ -3374,7 +3442,7 @@ static int tui_go_cic_home(const char* why) {
         clog("[cpl.tui_key.appmgr_vptr] CIC Home aborted: appmgr vptr mismatch");
         return 0;
     }
-    unsigned long fn = ((const unsigned long*)g_tk.appmgr_vptr)[5];
+    unsigned long fn = g_tk.set_fn;
     if (!tui_code_ptr(fn)) {
         clog("[cpl.tui_key.appmgr_fn] CIC Home aborted: bad setActiveApp slot");
         return 0;
@@ -3389,17 +3457,61 @@ static int tui_go_cic_home(const char* why) {
     ((SetActiveApp)fn)(mgr, CIC_APP_MAINMENU);
     return 1;
 }
+/* nav_outside. CarPlay's CIC application (CHmiApplicationManager word 15, the active one, as cam_app reads it): noted
+ * each time page 410 becomes visible, -1 until then. */
+static int g_cp_app_id = -1;
+/* The application manager if it checks out (and its setActiveApp in *set_fn), else 0. */
+static void* tui_appmgr(unsigned long* set_fn) {
+    if (!g_tk.appmgr_ok || !g_tk.get_appmgr || !g_tk.appmgr_vptr) return 0;
+    typedef void* (*GetAppMgr)();
+    void* mgr = ((GetAppMgr)g_tk.get_appmgr)();
+    if (!mgr || *(unsigned long*)mgr != g_tk.appmgr_vptr) return 0;
+    if (set_fn) {
+        *set_fn = g_tk.set_fn;              /* HmiMain's, not nav_mm's hook */
+        if (!tui_code_ptr(*set_fn)) return 0;
+    }
+    return mgr;
+}
+static void nav_note_cp_app() {
+    void* mgr = tui_appmgr(0);
+    if (!mgr) return;
+    int app = (int)((unsigned long*)mgr)[15];
+    if (app < 0 || app == CIC_APP_MAINMENU || (app >= 11 && app <= 13) || app == g_cp_app_id) return;
+    g_cp_app_id = app;
+    clog_val("nav_outside: CarPlay's CIC application", app);
+}
+/* HMI thread, NAV released (nav_outside, CarPlay running but not on screen; the phone was asked for the screen on the
+ * press): CarPlay's application in front if it is known and not already, then page 410 (EVENT_OPEN_CP, held back
+ * over a camera view). The page's visibility then resumes the display (visible_event). */
+static void nav_outside_open() {
+    unsigned long fn = 0;
+    void* mgr = tui_appmgr(&fn);
+    int app = mgr ? (int)((unsigned long*)mgr)[15] : -1;
+    clog_val("nav_outside: active CIC application", app);
+    if (!g_live_user) g_focus_left = 1;
+    if (mgr && g_cp_app_id >= 0 && app != g_cp_app_id) {
+        typedef void (*SetActiveApp)(void*, int);
+        clog_val("nav_outside: setActiveApp", g_cp_app_id);
+        ((SetActiveApp)fn)(mgr, g_cp_app_id);
+    }
+    cam_event(g_app, EVENT_OPEN_CP);
+    clog("nav_outside: CarPlay page asked for (EVENT_OPEN_CP)");
+}
 static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int btn = cpl_button_from_tui_key(k);
     if (btn < 0) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
     TuiKeySlot& sl = g_tui_slots[btn];
     const char* bname = cpl_button_name(btn);
+    if (btn == CPL_BTN_NAV && g_nm_eat_ms) {               /* NAV opened CarPlay from the main menu (nav_mm_take) */
+        if ((unsigned long)(mono_ms() - g_nm_eat_ms) < 3000UL) { if (!pressed) g_nm_eat_ms = 0; return 1; }
+        g_nm_eat_ms = 0;
+    }
     if (!pressed) {
         if (!sl.swallowed) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
         int held = sl.held_btn_p1;
-        int do_cic_home = sl.cic_home_armed;
-        sl.swallowed = 0; sl.held_btn_p1 = 0; sl.cic_home_armed = 0;
+        int do_cic_home = sl.cic_home_armed, do_outside = sl.outside_armed;
+        sl.swallowed = 0; sl.held_btn_p1 = 0; sl.cic_home_armed = 0; sl.outside_armed = 0;
         if (held) {
             int ap_btn = held - 1;
             int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, ap_btn, 0) : -1;
@@ -3409,12 +3521,28 @@ static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int*
             char why[48]; unsigned n = put_str(why, 0, bname); n = put_str(why, n, " -> CIC Home"); why[n] = 0;
             tui_go_cic_home(why);
         }
+        if (do_outside) nav_outside_open();
         return 1;
     }
     if (sl.swallowed) return 1;                            /* ignore long-press repeats while held */
+    /* nav_outside: NAV with a CarPlay session running but CarPlay not on screen (and no camera view) -> that CarPlay
+       screen: the phone is asked for it now, CarPlay's page is opened on the release. */
+    int out = btn == CPL_BTN_NAV ? (int)btn_cfg()->nav_outside : CPL_ACT_STOCK;
+    if (out != CPL_ACT_STOCK && !g_live_disp && !g_cam && !cam_view() && g_cp_input && g_app && voice_session()) {
+        int ui = btn_action_ui(out);
+        int rc = ui >= 0 ? g_cp_input(CICPLAY_IN_REQUEST_UI, ui, 0) : -1;
+        sl.swallowed = 1; sl.outside_armed = 1;
+        clog_btn_action(bname, cpl_action_name(out), "outside CarPlay (its page on the release)", rc);
+        return 1;
+    }
     int act = cpl_button_effective_tui(btn_cfg(), btn, g_tk.appmgr_ok);
     if (act == CPL_ACT_STOCK) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
     if (!(g_live_disp && !g_cam)) return ((TuiKeyFn)g_tk.orig)(self, key, pressed, is_long, steps);
+    if (g_foreign && k == CIC_KEY_MEDIA && !g_foreign_back) {   /* keeppic.on: CarPlay's sound back, then MEDIA's action */
+        g_foreign_back = 1;
+        clog("keeppic: MEDIA while another source plays -> ask for CarPlay's sound back");
+        auto_request(0);
+    }
     if (act == CPL_ACT_CIC_HOME) {
         sl.swallowed = 1;
         sl.cic_home_armed = 1;
@@ -3468,7 +3596,7 @@ static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int*
 static void tui_key_install(void* self) {
     char t[192]; unsigned n;
     /* Always resolve CHmiApplicationManager::getInstance() (used by cic_home buttons and OEM exit icon). */
-    unsigned long get_inst = 0, appmgr_vptr = 0;
+    unsigned long get_inst = 0, appmgr_vptr = 0, set_fn = 0;
     int appmgr_ok = 0;
     void* ctrl_ev = self ? dlsym(self, kMainMenuCtrlEv) : 0;
     unsigned long* appvt = self ? (unsigned long*)dlsym(self, kAppMgrVtable) : 0;
@@ -3479,7 +3607,9 @@ static void tui_key_install(void* self) {
             typedef void* (*GetAppMgr)();
             void* mgr = ((GetAppMgr)get_inst)();
             appmgr_vptr = (unsigned long)(appvt + 2);
-            unsigned long set_fn = mgr && *(unsigned long*)mgr == appmgr_vptr ? appvt[7] : 0;
+            unsigned long cur = appvt[7];
+            if (cur == (unsigned long)&nav_mm_set_hook) cur = g_nm.orig;   /* nav_mm's hook still in the entry */
+            set_fn = mgr && *(unsigned long*)mgr == appmgr_vptr ? cur : 0;
             if (tui_code_ptr(set_fn)) appmgr_ok = 1;
             else {
                 n = put_str(t, 0, "[cpl.tui_key.no_appmgr] CIC Home disabled: mgr=");
@@ -3497,7 +3627,8 @@ static void tui_key_install(void* self) {
         n = put_hex(t, n, ce); n = put_str(t, n, " appvt="); n = put_hex(t, n, (unsigned long)appvt);
         t[n] = 0; clog(t);
     }
-    g_tk.get_appmgr = get_inst; g_tk.appmgr_vptr = appmgr_vptr; g_tk.appmgr_ok = appmgr_ok;
+    g_tk.get_appmgr = get_inst; g_tk.appmgr_vptr = appmgr_vptr;
+    g_tk.set_fn = appmgr_ok ? set_fn : 0; g_tk.ctrl_ev = appmgr_ok ? ce : 0; g_tk.appmgr_ok = appmgr_ok;
 
     if (g_tk.slot) return;
     if (!cpl_button_any_tui(btn_cfg())) {
@@ -3531,6 +3662,102 @@ static void tui_key_restore() {
         g_tk.slot = 0;
     }
     tui_keys_release("session end");
+}
+/* nav_outside from the main menu. NAV on any iDrive screen but CarPlay's own page never reaches the TerminalUI hook:
+ * CHmiMainMenuL6's NAV hardkey function opens the navigation with setActiveApp(4 or 2) (nav_key_scan.h). While a
+ * session runs, CHmiApplicationManager's setActiveApp entry (vtable +0x14) holds nav_mm_set_hook. A call that returns
+ * into that function, with nav_outside set, a CarPlay session running but not on screen, no camera view and the
+ * native navigation not already in front, asks the phone for the nav_outside screen and brings CarPlay's page up
+ * instead (nav_outside_open: setActiveApp(CarPlay's application), page 410). Every other call goes to HmiMain's
+ * setActiveApp unchanged. Sites not found exactly, or the entry not HmiMain's: no hook, NAV stays stock. */
+#define NAV_MM_WINDOW 0x4000UL  /* nav_key_scan reads controllerEvent +- 16 KiB (switch -0x544, NAV function +0x1dde
+                                   on B1107) */
+static int nav_mm_take(void* self, int app) {
+    int out = (int)btn_cfg()->nav_outside;
+    if (out == CPL_ACT_STOCK) return 0;
+    if (!g_tk.appmgr_vptr || *(unsigned long*)self != g_tk.appmgr_vptr) return 0;
+    int cur = (int)((unsigned long*)self)[15];
+    if (g_logs) {
+        char b[96]; unsigned n = put_str(b, 0, "nav_outside (main menu): NAV opens application ");
+        n = put_int(b, n, app); n = put_str(b, n, ", active"); b[n] = 0; clog_val(b, cur);
+    }
+    for (int k = 0; k < g_nm.nsites; ++k)
+        if (cur == g_nm.app[k]) { clog("nav_outside (main menu): the navigation is in front -> stock"); return 0; }
+    if (g_live_disp && g_live_user) { clog("nav_outside (main menu): CarPlay on screen -> stock"); return 0; }
+    if (g_cam || cam_view()) { clog("nav_outside (main menu): camera view -> stock"); return 0; }
+    if (!g_cp_input || !g_app || !voice_session()) { clog("nav_outside (main menu): no CarPlay session -> stock"); return 0; }
+    long now = mono_ms();
+    if (g_nm_last_ms && (unsigned long)(now - g_nm_last_ms) < 1500UL) {
+        clog("nav_outside (main menu): NAV again within 1.5 s, the navigation stays shut"); return 1;
+    }
+    g_nm_last_ms = now ? now : 1; g_nm_eat_ms = g_nm_last_ms;
+    int ui = btn_action_ui(out);
+    int rc = ui >= 0 ? g_cp_input(CICPLAY_IN_REQUEST_UI, ui, 0) : -1;
+    clog_btn_action("NAV", cpl_action_name(out), "outside CarPlay (main menu)", rc);
+    nav_outside_open();
+    return 1;
+}
+static int nav_mm_set_hook(void* self, int app) {
+    unsigned long ra = (unsigned long)__builtin_return_address(0);
+    int i = 0;
+    while (i < g_nm.nsites && g_nm.ra[i] != ra) ++i;
+    if (g_logs) {
+        char b[96]; unsigned n = put_str(b, 0, "setActiveApp "); n = put_int(b, n, app);
+        n = put_str(b, n, i < g_nm.nsites ? " from the NAV key, return " : " from "); n = put_hex(b, n, ra);
+        b[n] = 0; clog(b);
+    }
+    if (i < g_nm.nsites && nav_mm_take(self, app)) return 1;
+    return ((int (*)(void*, int))g_nm.orig)(self, app);
+}
+static void nav_mm_install() {
+    char t[192]; unsigned n;
+    if (g_nm.slot) return;
+    if (!g_tk.appmgr_ok || !tui_code_ptr(g_tk.set_fn) || !tui_code_ptr(g_tk.ctrl_ev) || !g_tk.get_appmgr) {
+        clog("[cpl.nav_mm.no_appmgr] NAV from the main menu stays stock: no application manager");
+        return;
+    }
+    if (!g_nm.scanned) {                                   /* once per load: HmiMain's code does not change */
+        g_nm.scanned = 1;
+        unsigned long ce = g_tk.ctrl_ev;
+        nav_mem m; m.va = ce - NAV_MM_WINDOW; m.len = 2 * NAV_MM_WINDOW; m.p = (const unsigned char*)m.va;
+        nav_scan_result r;
+        r.hk_switch = r.nav_fn = r.nav_end = 0; r.nsites = 0;
+        int rc = tui_code_ptr(m.va) && tui_code_ptr(m.va + m.len) ? nav_key_scan(&m, ce, g_tk.get_appmgr, &r)
+                                                                  : (int)NAV_SCAN_BAD_ARGS;
+        if (rc != NAV_SCAN_OK) r.nsites = 0;
+        n = put_str(t, 0, rc == NAV_SCAN_OK ? "nav_outside (main menu): NAV key switch=" :
+                                             "[cpl.nav_mm.scan] NAV from the main menu stays stock: switch=");
+        n = put_hex(t, n, r.hk_switch); n = put_str(t, n, " nav="); n = put_hex(t, n, r.nav_fn);
+        n = put_str(t, n, " end="); n = put_hex(t, n, r.nav_end); n = put_str(t, n, " rc="); n = put_int(t, n, rc);
+        for (int k = 0; k < r.nsites; ++k) {
+            g_nm.ra[k] = r.site[k].ra; g_nm.app[k] = r.site[k].app;
+            n = put_str(t, n, " app "); n = put_int(t, n, r.site[k].app);
+            n = put_str(t, n, "@"); n = put_hex(t, n, r.site[k].ra);
+        }
+        t[n] = 0; clog(t);
+        g_nm.nsites = r.nsites;
+    }
+    if (!g_nm.nsites) return;
+    unsigned long* slot = (unsigned long*)g_tk.appmgr_vptr + 5;   /* _ZTV22CHmiApplicationManager + 0x1c */
+    unsigned long cur = *slot;
+    if (cur == (unsigned long)&nav_mm_set_hook) { g_nm.slot = slot; clog("nav_outside (main menu): hook still in"); return; }
+    if (cur != g_tk.set_fn) {
+        n = put_str(t, 0, "[cpl.nav_mm.slot] NAV from the main menu stays stock: setActiveApp entry holds ");
+        n = put_hex(t, n, cur); t[n] = 0; clog(t);
+        return;
+    }
+    g_nm.orig = cur;
+    g_nm.slot = slot; *slot = (unsigned long)&nav_mm_set_hook;   /* one aligned store */
+    n = put_str(t, 0, "nav_outside (main menu): setActiveApp hook installed, orig="); n = put_hex(t, n, cur);
+    t[n] = 0; clog(t);
+}
+/* Gives the entry back only if it still holds our hook. g_nm.orig stays (a call already in the hook still uses it). */
+static void nav_mm_restore() {
+    if (g_nm.slot) {
+        if (*g_nm.slot == (unsigned long)&nav_mm_set_hook) *g_nm.slot = g_nm.orig;
+        g_nm.slot = 0;
+    }
+    g_nm_last_ms = 0; g_nm_eat_ms = 0;
 }
 /* TUI video guard (B1009): showing page 410 makes CTerminalUIState::onTUIContainerVisible
  * (0x08ced57c) call CTerminalUIService::requestVideoChannel (0x08917ac8), which asks
@@ -3920,6 +4147,7 @@ static void keys_install() {
     buttons_load();
     void* self = dlopen(0, 2);
     tui_key_install(self);                                 /* needs no HmiMain profile; resolves appmgr first */
+    if (btn_cfg()->nav_outside != CPL_ACT_STOCK) nav_mm_install();   /* needs tui_key_install's appmgr */
     ptt_install(self);                                     /* needs no HmiMain profile */
     tel_install(self);                                     /* needs no HmiMain profile */
     if (!iba_profile_select()) { clog("keys: HmiMain not supported, no skip-key hook"); return; }
@@ -3974,6 +4202,7 @@ static void keys_restore() {
     ptt_restore();
     tel_restore();
     tui_key_restore();
+    nav_mm_restore();
     tuiv_restore();
     gps_restore();
 }
@@ -3982,7 +4211,7 @@ static void keys_restore() {
 /* A thread started at create waits CPL_AUTO_DELAY_S, then:
  *  - stays off unless the HmiMain profile and the HMI executor checks passed
  *    (iba_profile_select(), iba_capture_pu()): Connect must run on the HMI thread;
- *  - stays off if autostart.off exists (Auto-open button), or if autostart.run is
+ *  - stays off if autostart.off exists (Auto-open setting), or if autostart.run is
  *    left from a start that never finished (a crash during an automatic start);
  *  - waits for io-usb (CPL_IO_USB): at CIC boot io-usb comes up after this thread starts
  *    (around ~40 s). If it goes away,
@@ -3996,7 +4225,7 @@ static void keys_restore() {
  *    (message("Player started.")); autostart.run goes once the picture has been on
  *    CPL_AUTO_OK_MS or the session has ended (ao_done()).
  *  - CPL_AUTO_MAX_FAILS automatic starts in a row without a picture pause it until
- *    the Auto-open button is pressed (a phone that fails every time would otherwise
+ *    Auto-open is set to On (a phone that fails every time would otherwise
  *    be retried at each re-enumeration). */
 static void ao_trigger() {
     if (g_cp_polling || auto_busy_control()) return;
@@ -4043,7 +4272,7 @@ static void hmi_ao_loop(volatile int* quit_flag) {
         else waiting = 0;
         if (st == AO_ON && g_ao_lib_failed) st = AO_NOLIB;
         else if (st == AO_ON && !watching) st = AO_WAIT;
-        if (st != g_ao_state) { g_ao_state = st; status_line(g_app); }
+        if (st != g_ao_state) { g_ao_state = st; set_auto_changed(); }
         /* Connect posted but never run (executor stopped answering): give up on it. */
         if (g_ao_running && !g_cp_polling && (unsigned long)(mono_ms() - g_ao_trigger_ms) > 20000UL)
             ao_cancel("auto-open: Connect did not run on the HMI thread");
@@ -4076,7 +4305,6 @@ static void hmi_ao_loop(volatile int* quit_flag) {
 }
 
 static void hmi_on_connect(void* app) {
-    status_line(app);
     do_connect(app, 0);
 }
 static void hmi_on_disconnect(void* app) {
@@ -4084,27 +4312,310 @@ static void hmi_on_disconnect(void* app) {
     if (g_cp_busy && g_cp_busy() && g_cp_input) { g_cp_input(CICPLAY_IN_BYEBYE, 0, 0); clog("Disconnect pressed"); }
     else if (!g_cp_polling) close_retry(app);
 }
-static void hmi_on_auto(void* app) {
+/* Auto-open as the settings page sees it: off also after a crash or while paused. */
+static int ao_is_off() {
     int s = g_ao_state;
-    int is_off = s == AO_WAIT ? file_exists(CPL_AUTO_OFF) || file_exists(CPL_AUTO_MARK)
-                              : s == AO_OFF || s == AO_CRASH || s == AO_PAUSED;
-    if (is_off) {
+    return s == AO_WAIT ? file_exists(CPL_AUTO_OFF) || file_exists(CPL_AUTO_MARK)
+                        : s == AO_OFF || s == AO_CRASH || s == AO_PAUSED;
+}
+/* 1 ok, 0 autostart.off could not be written or removed (it still acts until the CIC restarts). */
+static int ao_set(int on) {
+    if (on) {
         if (!g_ao_running) unlink(CPL_AUTO_MARK);
         unlink(CPL_AUTO_OFF);
         g_ao_off = 0; g_ao_crash = 0; g_ao_fails = 0; g_ao_usb_tries = 0; g_ao_lib_failed = 0;
+        g_ao_state = AO_WAIT;   /* the auto-open thread tells within a second how it is */
         clog("Auto-open on");
-    } else {
-        touch(CPL_AUTO_OFF, 1); g_ao_off = 1;
-        clog("Auto-open off");
+        return !file_exists(CPL_AUTO_OFF);
     }
-    status_line(app);
+    g_ao_off = 1; g_ao_state = AO_OFF;
+    clog("Auto-open off");
+    return touch(CPL_AUTO_OFF, 1) != 0;
 }
+/* ------------ Settings button and its pages (CPPlugin.xml 520..547, 550..584, 600..683, 700..751) ------------ */
+/* Main page: Settings (action 520) opens page 600, one row per setting with its value (rows 521..526) and a note. A
+ * row opens the setting's own page with its choices: 610 (Max FPS, 527..533), 620 (audio buffer, 534..539), 630, 660,
+ * 670, 680 (two choices each, 540..547: mirroring, steering wheel, auto-open, logging), the current one marked.
+ * Pressing one picks it and goes back to page 600, where the note tells when it was saved; Back goes up one page.
+ * Pages are opened with their actionEvent (triggerEvent, as page 410 is); only hmiState, button, label and raDataModel
+ * are used, as on the main page. A page's title is its hmiState's textModel, BMW's attribute for that; its text= is
+ * the English one. Runs on the HMI thread (CPPlugin.so's onSetting). Max FPS, audio buffer, mirroring and steering
+ * wheel are files read at Connect: written by set_writer (a thread of its own, temporary file + rename), so a sleeping
+ * HDD never holds the HMI thread. Auto-open and logging act at once. Page 600's last two rows (actions 700, 701, models
+ * 710, 711) open 720 and 730 (702..705): Radio with CarPlay (keeppic.on) and NAV opens CarPlay (buttons.txt
+ * nav_outside, maps or stock). Both act at once too, and set_writer writes their file. */
+enum {
+    SET_ROWS = 8, SET_ROWS1 = 6, SET_FPS_N = 7, SET_AUD_N = 6,
+    SET_ACTIONS = 34, SET_A2 = 28,                         /* 0..27: actions 520..547, 28..33: 700..705 */
+    SET_M_ROW = 550, SET_M_NOTE = 556, SET_M_TITLE = 584,  /* page 600: rows 550..555, note, title */
+    SET_M_ROW2 = 710,                                      /* page 600: rows 6 and 7 */
+    SET_M_FPS = 557, SET_M_AUD = 565, SET_M_TGL = 572,     /* each choices page: its title, then its choices */
+    SET_M_TGL2 = 712,                                      /* the same for rows 6 and 7 (pages 720, 730) */
+    SET_EV_PAGE = 650, SET_EV_ROW = 651,                   /* 651..656: the choices pages, by row */
+    SET_EV_ROW2 = 750                                      /* 750, 751: those of rows 6 and 7 */
+};
+/* Rows in page order: first the four files read at Connect (also kSetFile's order), then those that act at once. */
+enum { SR_FPS, SR_AUDIO, SR_MIRROR, SR_DRIVE, SR_AUTO, SR_LOGS, SR_KEEP, SR_NAV };
+static const unsigned char kSetWord[SET_ROWS] = {CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_DRIVE, CPL_S_AUTO, CPL_S_LOGS,
+                                                 CPL_S_KEEPPIC, CPL_S_NAV};
+static const unsigned short kSetFps[SET_FPS_N] = {10, 15, 20, 25, 30, 45, 60};
+static const unsigned short kSetAudMs[SET_AUD_N] = {200, 300, 400, 500, 700, 1000};
+static const char* const kSetFile[4] = {CPL_FPS_TXT, CPL_DRA300_MS_TXT, CPL_MIRROR_ON, CPL_DRIVE_TXT};   /* by row */
+static volatile int g_set_val[SET_ROWS];       /* fps, ms, mirror 0/1, drive 0 LHD / 1 RHD, auto-open, logs, keeppic,
+                                                  nav (nav_outside not stock) 0/1 */
+static volatile int g_set_note = 0;            /* page 600's note: 0 what needs a new Connect, 1 saved, 2 not saved */
+static volatile int g_set_row = -1;            /* the row whose choices page was opened last */
+static volatile int g_set_shown = 0;           /* the pages have been filled in once */
+static volatile int g_wide = 0;                /* CPPlugin.so handles any UTF-8 text (it told us the language) */
+static unsigned long g_set_mtx[16];
+static volatile int g_set_mtx_ready = 0;
+static int g_set_want[SET_ROWS];               /* under g_set_mtx: values waiting for set_writer, by row */
+static unsigned g_set_dirty = 0, g_set_busy = 0;
+
+/* The first number in a file, or def (no file, no number). */
+static int set_read_int(const char* path, int def) {
+    int f = open(path, 0 /* O_RDONLY */);
+    if (f < 0) return def;
+    char b[16]; int n = read(f, b, sizeof b - 1); close(f);
+    int v = 0, k = 0;
+    for (; k < n && b[k] == ' '; ++k) {}
+    int start = k;
+    for (; k < n && b[k] >= '0' && b[k] <= '9' && v < 100000; ++k) v = v * 10 + (b[k] - '0');
+    return k > start ? v : def;
+}
+static void set_load() {
+    unsigned busy = 0;
+    if (g_set_mtx_ready) { pthread_mutex_lock(g_set_mtx); busy = g_set_busy; pthread_mutex_unlock(g_set_mtx); }
+    if (!busy) {   /* else set_writer is still at it: the files are older than g_set_val */
+        g_set_val[SR_FPS] = set_read_int(CPL_FPS_TXT, CPL_FPS);
+        g_set_val[SR_AUDIO] = set_read_int(CPL_DRA300_MS_TXT, CPL_DRA300_MS);
+        g_set_val[SR_MIRROR] = file_exists(CPL_MIRROR_ON);
+        g_set_val[SR_DRIVE] = set_read_int(CPL_DRIVE_TXT, 0) == 1;
+        g_set_val[SR_KEEP] = file_exists(CPL_KEEPPIC_ON);
+        if (!g_btn_loaded) buttons_load();   /* before the first Connect: what buttons.txt says, not the defaults */
+    }
+    g_set_val[SR_AUTO] = !ao_is_off();
+    g_set_val[SR_LOGS] = g_logs != 0;
+    g_set_val[SR_NAV] = btn_cfg()->nav_outside != CPL_ACT_STOCK;   /* another screen set on the stick counts as on */
+}
+/* A row's value as text: a number (fps, "300 ms") or a word. */
+static unsigned set_value(char* b, unsigned n, unsigned cap, int row, int v) {
+    if (row == SR_FPS || row == SR_AUDIO) {
+        if (n + 12 < cap) n = put_int(b, n, v);
+        return row == SR_AUDIO ? put_cap(b, n, cap, " ms") : n;
+    }
+    if (row == SR_DRIVE) return cpl_set_put(b, n, cap, v ? CPL_S_RIGHT : CPL_S_LEFT, g_lang);
+    return cpl_set_put(b, n, cap, v ? CPL_S_ON : CPL_S_OFF, g_lang);
+}
+/* Why auto-open does not run though it is on, or is off without being set to: after its value on page 600. */
+static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
+    int s = g_ao_state;
+    int w = s == AO_CRASH ? CPL_S_CRASH : s == AO_NOHMI ? CPL_S_NO_HMI : s == AO_NOLIB ? CPL_S_NO_USB : s == AO_PAUSED ? CPL_S_PAUSE : -1;
+    if (w < 0) return n;
+    n = put_cap(b, n, cap, " (");
+    n = cpl_set_put(b, n, cap, w, g_lang);
+    return put_cap(b, n, cap, ")");
+}
+/* Page 600 and the choices page of row (-1: none). */
+static void set_send(void* app, int row) {
+    char b[200];
+    for (int r = 0; r < SET_ROWS; ++r) {
+        unsigned n = cpl_set_put(b, 0, sizeof b, kSetWord[r], g_lang);
+        n = put_cap(b, n, sizeof b, ": ");
+        n = set_value(b, n, sizeof b, r, g_set_val[r]);
+        if (r == SR_AUTO) n = set_auto_why(b, n, sizeof b);
+        b[n] = 0;
+        ui(app, r < SET_ROWS1 ? SET_M_ROW + r : SET_M_ROW2 + r - SET_ROWS1, b);
+    }
+    int note = g_set_note;
+    b[cpl_set_put(b, 0, sizeof b, note == 1 ? CPL_S_SAVED : note == 2 ? CPL_S_NOT_SAVED : CPL_S_NOTE, g_lang)] = 0;
+    ui(app, SET_M_NOTE, b);
+    b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
+    ui(app, SET_M_TITLE, b);
+    if (row < 0 || row >= SET_ROWS) return;
+    b[cpl_set_put(b, 0, sizeof b, kSetWord[row], g_lang)] = 0;
+    int title = row == SR_FPS ? SET_M_FPS : row == SR_AUDIO ? SET_M_AUD
+              : row >= SET_ROWS1 ? SET_M_TGL2 + 3 * (row - SET_ROWS1) : SET_M_TGL + 3 * (row - SR_MIRROR);
+    ui(app, title, b);
+    int count = row == SR_FPS ? SET_FPS_N : row == SR_AUDIO ? SET_AUD_N : 2;
+    for (int i = 0; i < count; ++i) {
+        /* choice 0 of the two-choice page: On (Left for the steering wheel), choice 1: Off (Right) */
+        int v = row == SR_FPS ? kSetFps[i] : row == SR_AUDIO ? kSetAudMs[i] : row == SR_DRIVE ? i : !i;
+        unsigned n = 0;
+        if (v == g_set_val[row]) n = put_cap(b, n, sizeof b, g_wide ? "\xe2\x80\xa2 " : "* ");   /* U+2022 bullet */
+        b[set_value(b, n, sizeof b, row, v)] = 0;
+        ui(app, title + 1 + i, b);
+    }
+}
+/* Called after every change, by the HMI thread, set_writer and the auto-open thread: the one that sees another's change
+ * come in meanwhile sends again, so the page never keeps an older text. */
+static volatile unsigned g_set_gen = 0;
+static void set_show(void* app, int row) {
+    if (!app) return;
+    unsigned gen;
+    ++g_set_gen;
+    do { gen = g_set_gen; set_send(app, row); } while (gen != g_set_gen);
+}
+/* tmp + rename, so a file is either the old one or the new one, never half written. 1 ok. */
+static int set_write_file(const char* path, const char* text) {
+    static const char kTmp[] = CPL_DIR "/settings.tmp";
+    int f = open(kTmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    unsigned n = 0; while (text[n]) ++n;
+    int ok = write(f, text, n) == (int)n && fsync(f) == 0;
+    if (close(f) != 0) ok = 0;
+    if (ok && rename(kTmp, path) == 0) return 1;
+    unlink(kTmp);
+    return 0;
+}
+/* buttons.txt with its nav_outside line set to maps (on) or stock; every other byte kept. 1 ok. set_writer only. */
+static int set_write_nav(int on) {
+    static char in[8192], out[8192 + 32];
+    unsigned len = 0;
+    int fd = open(CPL_BUTTONS_TXT, 0 /* O_RDONLY */, 0);
+    if (fd >= 0) {
+        while (len + 1 < sizeof in) {
+            int r = read(fd, in + len, (unsigned)(sizeof in - 1 - len));
+            if (r <= 0) break;
+            len += (unsigned)r;
+        }
+        close(fd);
+    }
+    if (len + 1 >= sizeof in) { clog("settings: " CPL_BUTTONS_TXT " too long to edit"); return 0; }
+    int n = cpl_buttons_set_line(in, len, "nav_outside", cpl_action_name(on ? CPL_ACT_MAPS : CPL_ACT_STOCK), out,
+                                 sizeof out - 1);
+    if (n < 0) return 0;
+    out[n] = 0;
+    return set_write_file(CPL_BUTTONS_TXT, out);
+}
+static const char* set_file(int row) {
+    return row == SR_KEEP ? CPL_KEEPPIC_ON : row == SR_NAV ? CPL_BUTTONS_TXT : kSetFile[row];
+}
+static int set_write(int row, int v) {
+    if (row == SR_MIRROR) return v ? set_write_file(CPL_MIRROR_ON, "1\n") : unlink(CPL_MIRROR_ON) == 0 || errno == ENOENT;
+    if (row == SR_KEEP) return v ? set_write_file(CPL_KEEPPIC_ON, "1\n") : unlink(CPL_KEEPPIC_ON) == 0 || errno == ENOENT;
+    if (row == SR_NAV) return set_write_nav(v);
+    char t[16]; unsigned n = put_int(t, 0, v); t[n++] = '\n'; t[n] = 0;
+    return set_write_file(kSetFile[row], t);
+}
+static void* set_writer(void*) {
+    for (;;) {
+        int want[SET_ROWS];
+        pthread_mutex_lock(g_set_mtx);
+        unsigned d = g_set_dirty; g_set_dirty = 0;
+        for (int r = 0; r < SET_ROWS; ++r) want[r] = g_set_want[r];
+        if (!d) g_set_busy = 0;
+        pthread_mutex_unlock(g_set_mtx);
+        if (!d) return 0;
+        int note = 0, at_connect = 0;
+        for (int r = 0; r < SET_ROWS; ++r) {
+            if (!(d & (1u << r))) continue;
+            int ok = set_write(r, want[r]);
+            char m[96]; unsigned k = put_str(m, 0, ok ? "settings: written " : "settings: NOT written ");
+            k = put_str(m, k, set_file(r)); m[k] = 0; clog_val(m, want[r]);
+            if (r <= SR_DRIVE) at_connect = 1;
+            /* keeppic and nav already act: not saved, they do until a display start or Connect reads the file */
+            if (!ok && r <= SR_DRIVE)
+                g_set_val[r] = r == SR_MIRROR ? file_exists(CPL_MIRROR_ON) : r == SR_DRIVE ? set_read_int(CPL_DRIVE_TXT, 0) == 1
+                                              : set_read_int(kSetFile[r], r == SR_FPS ? CPL_FPS : CPL_DRA300_MS);
+            if (!ok) note = 2;
+        }
+        if (note || at_connect) g_set_note = note ? note : 1;   /* else the note stays (nothing waits for a Connect) */
+        set_show(g_app, g_set_row);
+    }
+}
+static void set_queue(int row, int v) {
+    int start = 0;
+    if (!g_set_mtx_ready) { g_set_note = 2; return; }
+    pthread_mutex_lock(g_set_mtx);
+    g_set_want[row] = v; g_set_dirty |= 1u << row;
+    if (!g_set_busy) g_set_busy = start = 1;
+    pthread_mutex_unlock(g_set_mtx);
+    if (start && spawn(&set_writer) != 0) {
+        pthread_mutex_lock(g_set_mtx); g_set_busy = 0; g_set_dirty = 0; pthread_mutex_unlock(g_set_mtx);
+        clog("settings: no writer thread");
+        g_set_note = 2;
+    }
+}
+/* Auto-open thread: its state changed, perhaps on its own (paused after failed starts). */
+static void set_auto_changed() {
+    if (!g_set_shown) return;
+    g_set_val[SR_AUTO] = !ao_is_off();
+    set_show(g_app, g_set_row);
+}
+/* A choice was made: page 600, already with the new value. */
+static void set_back(void* app, int row) {
+    set_show(app, row);
+    host_trigger(app, SET_EV_PAGE);
+}
+/* A row was pressed: its choices page. */
+static int set_open(void* app, int row) {
+    g_set_row = row;
+    set_show(app, row);
+    host_trigger(app, row >= SET_ROWS1 ? SET_EV_ROW2 + row - SET_ROWS1 : SET_EV_ROW + row);
+    return 0;
+}
+/* NAV opens CarPlay set on page 730: at once (the main-menu hook in or out; the TerminalUI hook reads nav_outside at
+ * each key), buttons.txt then by set_writer. */
+static void set_nav_apply(int on) {
+    btn_cfg();                                             /* g_btn_cfg set up */
+    g_btn_cfg.nav_outside = (unsigned char)(on ? CPL_ACT_MAPS : CPL_ACT_STOCK);
+    if (on && g_tk.appmgr_ok) nav_mm_install();           /* else at the next Connect */
+    if (!on) nav_mm_restore();
+    if (on && g_tk.get_appmgr && !g_tk.slot)              /* tui_key_install has run, without its hook */
+        clog("settings: no hardkey hook (every iDrive hardkey stock at start): NAV opens CarPlay after the next start");
+}
+/* CPPlugin.so's onSetting: i = action - 520. Returns 1 when CPPlugin.so is to switch logging (its file and flag). */
+static int set_action(void* app, int i) {
+    if (i == 0) {
+        set_load();
+        g_set_note = 0; g_set_row = -1; g_set_shown = 1;
+        set_show(app, -1);
+        host_trigger(app, SET_EV_PAGE);
+        return 0;
+    }
+    if (!g_set_shown) return 0;   /* a choice from a page CPPlugin's 520 never filled in */
+    int row, v;
+    if (i >= SET_A2) {                                     /* 700..705: rows 6 and 7, then their choices (On, Off) */
+        int k = i - SET_A2;
+        if (k < 2) return set_open(app, SET_ROWS1 + k);
+        k -= 2; row = SET_ROWS1 + k / 2; v = !(k % 2);
+    } else if (i <= SET_ROWS1) return set_open(app, i - 1);
+    else {
+        int k = i - 1 - SET_ROWS1;
+        if (k < SET_FPS_N) { row = SR_FPS; v = kSetFps[k]; }
+        else if ((k -= SET_FPS_N) < SET_AUD_N) { row = SR_AUDIO; v = kSetAudMs[k]; }
+        else {
+            k -= SET_AUD_N; row = SR_MIRROR + k / 2;
+            v = row == SR_DRIVE ? k % 2 : !(k % 2);
+        }
+    }
+    if (row == SR_LOGS && g_logs != v) { clog_val("settings: logging", v); return 1; }   /* then hmi_on_logs */
+    if (v != g_set_val[row]) {
+        clog_val(row == SR_FPS ? "settings: max fps" : row == SR_AUDIO ? "settings: audio buffer ms"
+                 : row == SR_MIRROR ? "settings: mirroring" : row == SR_AUTO ? "settings: auto-open"
+                 : row == SR_KEEP ? "settings: Radio with CarPlay (keeppic.on)"
+                 : row == SR_NAV ? "settings: NAV opens CarPlay (nav_outside maps)" : "settings: RHD", v);
+        g_set_val[row] = v; g_set_note = 0;
+        if (row == SR_AUTO) { if (!ao_set(v)) g_set_note = 2; }
+        else {
+            if (row == SR_KEEP) g_keeppic = v;             /* at once too (else read at each display start) */
+            if (row == SR_NAV) set_nav_apply(v);
+            set_queue(row, v);
+        }
+    }
+    set_back(app, row);
+    return 0;
+}
+/* CPPlugin.so tried to switch logging (set_action returned 1); on: how it is now. */
 static void hmi_on_logs(void* app, int on) {
+    g_set_note = on == g_logs ? 2 : 0;
     g_logs = on;
-    status_line(app);
+    g_set_val[SR_LOGS] = on != 0;
+    set_back(app, SR_LOGS);
 }
 static void hmi_on_page_open(void* app) {
-    status_line(app);
+    status_resend(app);
 }
 static void hmi_on_keys(const unsigned* values, unsigned valid) {
     key_event(0, values, valid);
@@ -4148,7 +4659,6 @@ static const cpl_hmi_ops kHmiOps = {
     CPL_HMI_API_VERSION,
     &hmi_on_connect,
     &hmi_on_disconnect,
-    &hmi_on_auto,
     &hmi_on_logs,
     &hmi_on_page_open,
     &hmi_on_keys,
@@ -4170,6 +4680,7 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
     g_logs = host->logs_on;
     if (!g_gps_mtx_ready) g_gps_mtx_ready = (pthread_mutex_init(g_gps_mtx, 0) == 0);
     if (!g_ui_mtx_ready) g_ui_mtx_ready = (pthread_mutex_init(g_ui_mtx, 0) == 0);
+    if (!g_set_mtx_ready) g_set_mtx_ready = (pthread_mutex_init(g_set_mtx, 0) == 0);
     auto_runtime_init();
 #ifndef CPL_HMI_HOST_TEST
     hmi_bind_cicplay();
@@ -4182,18 +4693,17 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
 
 /* Optional exports, found by CPPlugin.so with dlsym (with an older CPPlugin.so they are just not called). */
 
-/* The CIC's mmi.language number. On a change the settings line and the newest status line go out again. */
+/* The CIC's mmi.language number. On a change the settings pages and the newest status line go out again. */
 extern "C" void cicplay_hmi_lang(int cic_lang) {
     int lang = cpl_lang_from_cic(cic_lang);
+    g_wide = 1;   /* a CPPlugin.so that tells the language sends UTF-16, or spells the text with what it can show */
     if (lang == g_lang) return;
     g_lang = lang;
     clog_val("texts: page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl)", lang);
     void* app = g_app;
-    if (!app || !g_ui_mtx_ready) return;
-    status_line(app);
-    char last[sizeof g_ui_status];
-    pthread_mutex_lock(g_ui_mtx); copy_str(last, g_ui_status, sizeof last); pthread_mutex_unlock(g_ui_mtx);
-    if (last[0]) ui_send(app, MODEL_STATUS, last, 0);
+    if (!app) return;
+    if (g_set_shown) set_show(app, g_set_row);
+    status_resend(app);
 }
 
 /* A status text of CPPlugin.so's own (English): shown translated, and remembered as the newest status line. With
@@ -4201,4 +4711,11 @@ extern "C" void cicplay_hmi_lang(int cic_lang) {
 extern "C" void cicplay_hmi_status(void* app, const char* en) {
     if (app) ui(app, MODEL_STATUS, en);
     else status_remember(en);
+}
+
+/* The Settings button and its pages (CPPlugin.so's onSetting, HMI thread): i = action id - 520, or 28 + action id - 700
+ * for 700..705. Returns 1 when
+ * CPPlugin.so is to switch logging on or off itself (it owns logs.on and its own flag). */
+extern "C" int cicplay_hmi_settings(void* app, int i) {
+    return app && i >= 0 && i < SET_ACTIONS ? set_action(app, i) : 0;
 }

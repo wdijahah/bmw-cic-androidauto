@@ -87,21 +87,59 @@ T2UB Nano. Other RTL8821CU Wi-Fi + Bluetooth dongles should work but are unteste
 See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:
 
 - **iDrive hardkeys** (active while CarPlay is on screen and not under camera/PDC): `menu` (default `home`), `option` (`cic_home`), `media` / `cd` (`now_playing`), `radio` (`stock`), `tel` (`phone`), `nav` (`maps`).
+- **NAV outside CarPlay**: `nav_outside` (default `stock`) is the NAV hardkey while a CarPlay session runs but CarPlay is not on screen (CIC menus, radio, ...): `maps`, `now_playing`, `phone` or `music` opens that CarPlay screen in place of BMW navigation; `stock` keeps BMW navigation. Inside BMW navigation NAV stays BMW's (map / menu), not under camera/PDC either, and without a session NAV is always BMW's. On other screens the plugin finds, in HmiMain's own code, the two calls the main menu's NAV function makes to open the navigation, and takes only those (`nav_outside (main menu)` in the log; if they are not found NAV stays BMW's).
 - **Steering wheel / center stack**: `mfl_voice` / `ptt` (`siri`), `mfl_tel` (`call`), `mfl_skip` (`skip`), `panel_skip` (`skip`), `mfl_wheel` / `wheel` (F-series steering-wheel scroll wheel turned, one track a flick: `skip` or `stock`; `mfl_wheel_inverted=1` for up = next / down = previous, default `0`), `mfl_wheel_press` / `wheel_press` (its short push, on the release: `play_pause` or any single-button action). While CarPlay audio is the source, the skip keys and the scroll wheel are CarPlay's alone (the car does not react to them, and a long push of the scroll wheel does nothing); on any other source they are the car's. A scroll wheel push set to a non-media action (e.g. `select`) is CarPlay's whenever that action is, like the other steering-wheel buttons.
 - **Actions**: `stock` (pass through to CIC), `home`, `back`, `select` (the knob's push), `cic_home` (leave CarPlay to CIC Main Menu), `maps`, `now_playing`, `phone`, `music`, `siri`, `play_pause`, `play`, `pause`, `next`, `prev`, `call` (answer/end active call even when hidden, else CarPlay Phone), `call_only` (answer/end calls, else stock CIC), `call_accept`, `call_end`, `mute`, and `skip` (`mfl_skip` / `panel_skip` / `mfl_wheel` only).
 
 If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_home` binding stay stock CIC so you cannot be stranded without a CIC Main Menu button.
 
+## Settings on the CIC (Settings button)
+
+The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a blank line and the status line
+("Waiting" while there is nothing else to say). Settings opens a page with one row per setting and its current value;
+pushing a row opens that setting's choices with the current one marked (•), and pushing a choice picks it and goes back
+to the list, which shows the new value. Back goes up one page:
+
+| Row | Choices | File in `/mnt/hbdebug/cpl` | Takes effect |
+| --- | --- | --- | --- |
+| Max FPS | 10, 15, 20, 25, 30, 45, 60 | `maxfps.txt` | next Connect |
+| Audio buffer | 200, 300, 400, 500, 700, 1000 ms | `dra300_ms.txt` | next Connect |
+| Screen mirroring | On / Off | `mirror.on` | next Connect |
+| Steering wheel | Left / Right | `drive.txt` | next Connect |
+| Auto-open | On / Off | `autostart.off` | at once |
+| Logging | On / Off | `logs.on` | at once |
+| Radio with CarPlay | On / Off | `keeppic.on` | at once |
+| NAV opens CarPlay | On / Off | `buttons.txt` (`nav_outside=maps` / `stock`) | at once |
+
+- **Radio with CarPlay**: another audio source picked in the CIC (RADIO, ...) while CarPlay plays no longer closes
+  CarPlay. Its picture stays (hidden while the CIC shows its own screens) over the other source's sound, and the
+  phone's media is paused; MEDIA on the CarPlay page brings CarPlay's sound back.
+- **NAV opens CarPlay**: the NAV hardkey opens CarPlay Maps while a CarPlay session runs but CarPlay is not on screen
+  (see `nav_outside` under Button remapping). On sets the line to `maps`, Off to `stock`; another CarPlay screen set
+  there on the stick shows as On.
+
+The files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
+under the list shows "Saved, from the next Connect" (for the four read at Connect) or "Not saved" when that is done. If auto-open cannot run, its row
+says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
+from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`,
+`keeppic.on`) as the stick has them, removed when it has none; `drive.txt`, `logs.on` and `buttons.txt` only when the
+stick has them. The pages are
+plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's title is its
+hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the English title in
+`text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
+
 ## Languages
 
-The CarPlay page follows the language set on the CIC: the button labels, the settings line under them and the status
-line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language: English).
-CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no HmiMain
-addresses are involved and every supported build gets it; a language change shows up while the page is open. Texts go
-to the CIC as UTF-16, so accents and Polish letters come out right.
+The CarPlay page follows the language set on the CIC: the button labels, the settings pages with their titles and the
+status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language:
+English). CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no
+HmiMain addresses are involved and every supported build gets it; a language change shows up while the page is open. It
+asks for the value when the page opens, on Connect and on the settings buttons, until the CIC has sent it once. Texts go
+to the CIC as UTF-16, so accents and Polish letters come out right (should HmiMain lack the functions for that, as
+Latin-1, with the Polish letters written without their accents).
 
 The English texts are in `src/cic/cpl_messages.h`, their translations in `src/cic/cpl_i18n.h`. CPPlugin.so (NOR flash)
-holds only the button labels and the settings words; every other text is translated by libcicplay.so, so a status
+holds only the button labels and the idle status "Waiting"; every other text is translated by libcicplay.so, so a status
 shown before libcicplay.so is loaded (for example "Corrupt Install") stays English. `plugin.log` is always English and
 records the CIC's language number (`mmi.language=`).
 

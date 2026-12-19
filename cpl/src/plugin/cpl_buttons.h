@@ -20,6 +20,8 @@
  *   mfl_wheel=skip
  *   mfl_wheel_press=play_pause
  *   mfl_wheel_inverted=0   (1: scroll wheel up = next, down = previous)
+ *   nav_outside=stock      (maps, now_playing, phone, music: NAV while a CarPlay session runs but CarPlay is not on
+ *                           screen opens that CarPlay screen; stock: BMW navigation, as without a session)
  *
  * Missing entries keep their defaults. Invalid lines are reported via the optional
  * error callback without aborting parsing of valid lines. */
@@ -77,6 +79,7 @@ enum CplButtonParseErr {
 struct CplButtonConfig {
     unsigned char action[CPL_BTN_COUNT];
     unsigned char mfl_wheel_inverted;  /* 0: down = next (default), 1: up = next */
+    unsigned char nav_outside;         /* NAV with CarPlay not on screen: CPL_ACT_STOCK, or a requestUI action */
 };
 
 struct CplButtonParseStats {
@@ -118,6 +121,7 @@ static void cpl_buttons_defaults(struct CplButtonConfig* cfg) {
     cfg->action[CPL_BTN_MFL_WHEEL] = CPL_ACT_SKIP;
     cfg->action[CPL_BTN_MFL_WHEEL_PRESS] = CPL_ACT_PLAY_PAUSE;
     cfg->mfl_wheel_inverted = 0;
+    cfg->nav_outside = CPL_ACT_STOCK;
 }
 
 static const char* cpl_button_name(int btn) {
@@ -165,6 +169,12 @@ static int cpl_button_action_valid(int btn, int act) {
         return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP;
     }
     return act != CPL_ACT_SKIP;
+}
+
+/* nav_outside: stock, or an action that opens a CarPlay screen (requestUI). */
+static int cpl_button_outside_valid(int act) {
+    return act == CPL_ACT_STOCK || act == CPL_ACT_MAPS || act == CPL_ACT_NOW_PLAYING ||
+           act == CPL_ACT_PHONE || act == CPL_ACT_MUSIC;
 }
 
 static int cpl_button_parse_id(const char* s, unsigned len) {
@@ -218,7 +228,7 @@ static int cpl_button_any_tui(const struct CplButtonConfig* cfg) {
     for (i = 0; i < CPL_BTN_TUI_COUNT; ++i) {
         if (cfg->action[i] != CPL_ACT_STOCK) return 1;
     }
-    return 0;
+    return cfg->nav_outside != CPL_ACT_STOCK;
 }
 
 static int cpl_button_has_cic_home(const struct CplButtonConfig* cfg) {
@@ -319,6 +329,21 @@ static void cpl_buttons_parse(const char* buf, unsigned len, struct CplButtonCon
             if (stats) ++stats->applied;
             continue;
         }
+        if (cpl_btn_eq_ci(buf + k0, k1 - k0, "nav_outside")) {
+            act = cpl_button_parse_action(buf + v0, v1 - v0);
+            if (act < 0 || !cpl_button_outside_valid(act)) {
+                if (stats) ++stats->errors;
+                if (on_err) {
+                    cpl_btn_copy_tok(kbuf, sizeof kbuf, buf + k0, k1 - k0);
+                    cpl_btn_copy_tok(vbuf, sizeof vbuf, buf + v0, v1 - v0);
+                    on_err(err_ctx, line_no, act < 0 ? CPL_BTN_ERR_ACTION : CPL_BTN_ERR_COMBO, kbuf, vbuf);
+                }
+                continue;
+            }
+            cfg->nav_outside = (unsigned char)act;
+            if (stats) ++stats->applied;
+            continue;
+        }
         btn = cpl_button_parse_id(buf + k0, k1 - k0);
         if (btn < 0) {
             if (stats) ++stats->errors;
@@ -351,6 +376,57 @@ static void cpl_buttons_parse(const char* buf, unsigned len, struct CplButtonCon
         cfg->action[btn] = (unsigned char)act;
         if (stats) ++stats->applied;
     }
+}
+
+/* buf (a buttons.txt) into out with every "key=..." line made "key=value" (spaces allowed around the key, any case;
+ * the line's own ending kept, a comment after its value dropped), or "key=value" added at the end when no line has the
+ * key. Every other byte is kept. key: lower case. Returns the length written to out, or -1 when out (cap) is too small. */
+static int cpl_buttons_set_line(const char* buf, unsigned len, const char* key, const char* value,
+                                char* out, unsigned cap) {
+    unsigned pos = 0, n = 0, klen = 0, vlen = 0, i;
+    int found = 0;
+    while (key[klen]) ++klen;
+    while (value[vlen]) ++vlen;
+    if (!buf) len = 0;
+    while (pos < len) {
+        unsigned start = pos, eol, k, m;
+        int match = 0;
+        while (pos < len && buf[pos] != '\n') ++pos;
+        if (pos < len) ++pos;                               /* pos: just after this line's '\n' */
+        eol = pos;
+        if (eol > start && buf[eol - 1] == '\n') --eol;
+        if (eol > start && buf[eol - 1] == '\r') --eol;     /* [eol, pos): the line ending, kept as it was */
+        k = start;
+        if (start == 0 && len >= 3 && (unsigned char)buf[0] == 0xef && (unsigned char)buf[1] == 0xbb &&
+            (unsigned char)buf[2] == 0xbf) k = 3;           /* UTF-8 BOM */
+        while (k < eol && (buf[k] == ' ' || buf[k] == '\t')) ++k;
+        if (eol - k > klen && cpl_btn_eq_ci(buf + k, klen, key)) {
+            for (m = k + klen; m < eol && (buf[m] == ' ' || buf[m] == '\t'); ++m) {}
+            match = m < eol && buf[m] == '=';
+        }
+        if (!match) {
+            if (n + (pos - start) > cap) return -1;
+            for (i = start; i < pos; ++i) out[n++] = buf[i];
+            continue;
+        }
+        found = 1;
+        if (n + (k - start) + klen + 1 + vlen + (pos - eol) > cap) return -1;
+        for (i = start; i < k; ++i) out[n++] = buf[i];      /* a BOM, the indentation */
+        for (i = 0; i < klen; ++i) out[n++] = key[i];
+        out[n++] = '=';
+        for (i = 0; i < vlen; ++i) out[n++] = value[i];
+        for (i = eol; i < pos; ++i) out[n++] = buf[i];
+    }
+    if (!found) {
+        int nl = n > 0 && out[n - 1] != '\n';
+        if (n + (unsigned)nl + klen + 1 + vlen + 1 > cap) return -1;
+        if (nl) out[n++] = '\n';
+        for (i = 0; i < klen; ++i) out[n++] = key[i];
+        out[n++] = '=';
+        for (i = 0; i < vlen; ++i) out[n++] = value[i];
+        out[n++] = '\n';
+    }
+    return (int)n;
 }
 
 #endif
