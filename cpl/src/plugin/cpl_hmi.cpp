@@ -715,7 +715,8 @@ static void hsct_log(const char* why) {
     n = put_str(b, n, " ("); n = put_str(b, n, why); n = put_str(b, n, ")"); b[n] = 0;
     clog(b);
 }
-static void hsct_changed(void*, void*) { hsct_log("changed"); }
+static void mute_pause_seen();
+static void hsct_changed(void*, void*) { hsct_log("changed"); mute_pause_seen(); }
 /* ---- CarPlay's sound: entertainment source 0x80 on the DRA300's decoder 3 ----
  * Connection 0x80: AUX IN of the head unit (FBlock 24.01, HmiMain source 17, entertainment). Its default input is the
  * analog AUX1; the helper auxsrc changes Second's name for it to DEC2, the DRA300's decoder 3, which libcicplay feeds
@@ -3070,6 +3071,25 @@ static const char kTelVtable[] = "_ZTVN22CPxyControlElementsMFL16CTelephoneButto
 static MflBtnState g_ptt;
 static MflBtnState g_tel;
 static int tel_call_state() { return g_cp_call_state ? g_cp_call_state() : CPL_CALL_IDLE; }
+/* The volume knob's mute (connection 0x12 listed beside CarPlay's 0x80): the phone pauses, as newer BMWs do, and plays
+ * again when the mute ends, if it was this that paused it. Not during a call. A CIC going to sleep looks the same; a pause
+ * then does no harm. HMI thread (the table's listener). */
+static int g_mute_paused = 0;
+static void mute_pause_seen() {
+    static const unsigned short kMute[] = {HSCT_CONN_MUTE}, kMine[] = {CONN_ENT};
+    unsigned state = 0;
+    int ent = hsct_has(kMine, 1, 0, &state), muted = ent && hsct_has(kMute, 1, 0);
+    if (!g_cp_input || !g_cp_busy || !g_cp_busy()) { g_mute_paused = 0; return; }
+    if (muted && !g_mute_paused && tel_call_state() == CPL_CALL_IDLE) {
+        if (g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PAUSE, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PAUSE, 0);
+        g_mute_paused = 1; clog("mute: CarPlay paused");
+    } else if (!muted && g_mute_paused) {
+        g_mute_paused = 0;
+        if (!ent) { clog("mute over, but CarPlay is not the source any more: stays paused"); return; }
+        if (g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PLAY, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PLAY, 0);
+        clog("mute over: CarPlay plays again");
+    }
+}
 static int tui_code_ptr(unsigned long a) {
 #ifdef __SH__
     if (a & 1UL) return 0;
